@@ -9,6 +9,9 @@
 #if os(macOS) || os(iOS) || os(visionOS) || os(macCatalyst)
 import Foundation
 import CoreGraphics
+#if os(macOS)
+import QuartzCore
+#endif
 
 /// The value inputs that one frame preparation consumes.
 private struct FramePreparationRequest: Sendable {
@@ -1006,16 +1009,42 @@ final class TerminalRenderOwner: Sendable {
     }
 
     @MainActor
-    func removeMetalRenderer (timeout: TimeInterval = 5) -> Bool {
+    func removeMetalRenderer () -> Bool {
         precondition(currentSession()?.terminal.terminalLock.isLockedByCurrentThread != true,
                      "Metal teardown cannot wait while the terminal lock is held")
         return withRenderState { state in
-            guard state.renderer?.waitForIdle(timeout: timeout) != false else { return false }
+            guard state.renderer?.waitForIdle() != false else { return false }
             state.renderer = nil
             state.needsExternalDraw = false
             return true
         }
     }
+
+#if os(macOS)
+    @MainActor
+    func retireMetalRenderer(keepingSurfaceAlive surface: CALayer?) {
+        let renderer = withRenderState { state in
+            let renderer = state.renderer
+            state.renderer = nil
+            state.needsExternalDraw = false
+            return renderer
+        }
+        renderer?.retire(keepingSurfaceAlive: surface)
+    }
+
+#if DEBUG
+    func delayNextMetalFrameCompletionForTesting(
+        _ delay: @escaping MetalTerminalRenderer.FrameCompletionDelay
+    ) -> MetalTerminalRenderer?
+    {
+        withRenderState { state in
+            guard let renderer = state.renderer else { return nil }
+            renderer.nextFrameCompletionDelayForTesting = delay
+            return renderer
+        }
+    }
+#endif
+#endif
 
     var completedMetalRenders: Int {
         withRenderState { $0.renderer?.completedRenders ?? 0 }

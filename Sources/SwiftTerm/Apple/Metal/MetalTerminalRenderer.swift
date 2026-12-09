@@ -1113,6 +1113,13 @@ final class MetalTerminalRenderer {
     private let redrawState: MetalRedrawState
     private let cursorBlinkController: MetalCursorBlinkController
     private let frameSemaphore = DispatchSemaphore(value: 1)
+#if os(macOS)
+    private let pendingFrames = DispatchGroup()
+#if DEBUG
+    typealias FrameCompletionDelay = @Sendable (@escaping @Sendable () -> Void) -> Void
+    var nextFrameCompletionDelayForTesting: FrameCompletionDelay?
+#endif
+#endif
     private let redrawLock = NSLock()
     private var activeProfileCounters = MetalProfileCounters()
     private var totalProfileCounters = MetalProfileCounters()
@@ -1505,6 +1512,14 @@ final class MetalTerminalRenderer {
         }
         let frameSemaphore = self.frameSemaphore
         let redrawState = redrawState
+#if os(macOS)
+        let pendingFrames = self.pendingFrames
+        pendingFrames.enter()
+#if DEBUG
+        let completionDelay = nextFrameCompletionDelayForTesting
+        nextFrameCompletionDelayForTesting = nil
+#endif
+#endif
         commandBuffer.addCompletedHandler { _ in
             frameSemaphore.signal()
             // Fires on a Metal thread the moment the frame is done, which is
@@ -1514,6 +1529,15 @@ final class MetalTerminalRenderer {
             if redrawState.consumePendingRedraw() {
                 redrawState.requestRedraw()
             }
+#if os(macOS)
+#if DEBUG
+            if let completionDelay {
+                completionDelay { pendingFrames.leave() }
+                return
+            }
+#endif
+            pendingFrames.leave()
+#endif
         }
         bufferPool.beginFrame()
         let viewport = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
@@ -1677,6 +1701,25 @@ final class MetalTerminalRenderer {
         frameSemaphore.signal()
         return true
     }
+
+#if os(macOS)
+    /// Called on main after the render owner has stopped submitting frames.
+    @MainActor
+    func retire(keepingSurfaceAlive surface: CALayer?) {
+        _ = redrawState.setCursorBlinkWanted(false)
+        cursorBlinkController.shutdown()
+        requestRedraw = nil
+        discardPreparedSnapshot()
+        guard pendingFrames.wait(timeout: .now()) == .timedOut else { return }
+
+        // Only the renderer and layer outlive the close. Release them on main
+        // after the last completion, without keeping the terminal view alive.
+        pendingFrames.notify(queue: .main) { [self, surface] in
+            withExtendedLifetime((self, surface)) {}
+        }
+    }
+
+#endif
 
     /// Worst case before the working set is stable: a few grows
     /// (1024 -> ... -> maxSize) can invalidate passes, then one reset, and

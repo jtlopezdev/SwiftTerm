@@ -536,7 +536,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
         let owner = renderOwner
         let applyEffects: @MainActor @Sendable (MainFrameEffects) -> Void = { [weak self] effects in
-            guard let self else { return }
+            guard let self, !self.isUIClosed else { return }
             var effects = effects
             // A resize applied at once on main can come after this frame
             // resized the terminal, and it has reported the newer size.
@@ -600,12 +600,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     private var progressBarView: TerminalProgressBarView?
     private(set) var progressReportTimer: Timer?
     var schedulesProgressReportTimer = true
-    private enum UIShutdownState {
-        case active
-        case stopping
-        case stopped
-    }
-    private var uiShutdownState = UIShutdownState.active
+    private var isUIClosed = false
 
     /// Tracks the selection state of the terminal, and can be used to set it
     /// programmatically (see `SelectionService`).
@@ -747,6 +742,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// - Throws: ``MetalError`` if the Metal device or pipeline cannot be
     ///   initialized (for example, on hardware without Metal support).
     public func setUseMetal(_ enabled: Bool) throws {
+        guard !isUIClosed else { return }
         if enabled == useMetalRenderer {
             return
         }
@@ -794,11 +790,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     /// Detaches the Metal surface after the render owner has released it.
     private func detachMetalRendererUI() {
-        unbindSurface(metalView)
-        metalView?.removeFromSuperview()
-        metalView = nil
-        metalDrawDelegate = nil
-        metalBoundWindow = nil
+        removeMetalSurface()
         updateBackingLayerBackground()
         if let caretView = caretView {
             caretView.isHidden = false
@@ -806,6 +798,14 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
         needsDisplay = true
         invalidateTerminalContents()
+    }
+
+    private func removeMetalSurface() {
+        unbindSurface(metalView)
+        metalView?.removeFromSuperview()
+        metalView = nil
+        metalDrawDelegate = nil
+        metalBoundWindow = nil
     }
 
     func metalRenderingScaleFactor() -> CGFloat {
@@ -1089,7 +1089,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// in an occluded one; nothing is drawn in those cases.
     open override func viewDidUnhide() {
         super.viewDidUnhide()
-        guard uiShutdownState == .active,
+        guard !isUIClosed,
               window != nil,
               !hasHiddenAncestor,
               frameDriver?.isVisibilitySuspended != true
@@ -1132,7 +1132,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         submitFrameDraw(prepared)
         let effects = prepared.mainEffects
         Task { @MainActor [weak self] in
-            guard let self, self.uiShutdownState == .active else { return }
+            guard let self, !self.isUIClosed else { return }
             var effects = effects
             // Output can arrive, and a display-link frame can run, before this
             // Task: report the current scroll position, and drop a size that a
@@ -1153,7 +1153,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     open override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard uiShutdownState == .active else { return }
+        guard !isUIClosed else { return }
         frameDriver.bind(to: window == nil ? nil : self)
         hasFocus = window?.firstResponder === self
         updateTerminalFocus()
@@ -1191,7 +1191,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     open override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        guard uiShutdownState == .active else { return }
+        guard !isUIClosed else { return }
         // This also fires for color space changes, where the grid is still
         // right and a full re-measure (and the resize it can imply) would be
         // wrong. The re-measure refreshes the cached view state itself, and
@@ -1213,7 +1213,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// AppKit keeps the first responder when a window loses key status. Terminal
     /// focus therefore depends on both responder ownership and window activation.
     private func updateTerminalFocus() {
-        guard uiShutdownState == .active, terminal != nil else { return }
+        guard !isUIClosed, terminal != nil else { return }
         let focused = hasFocus
         // Releases can be lost when either the responder or the key window changes.
         if !focused { keyboardRouter.focusLost() }
@@ -1351,22 +1351,19 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// An owner must call this method when it permanently releases the view.
     /// A temporary `window == nil` transition is not permanent teardown.
     ///
-    /// Checks committed GPU work without waiting for it on the main actor.
-    /// If it is still active, returns `false` and keeps the Metal graph attached
-    /// until the owner retries.
+    /// Stops the UI immediately. Committed Metal work keeps the renderer and
+    /// layer alive through GPU completion, independently of the view.
     @MainActor
     @discardableResult
     public func updateUiClosed() -> Bool {
-        guard uiShutdownState != .stopped else { return true }
-        uiShutdownState = .stopping
+        guard !isUIClosed else { return true }
+        isUIClosed = true
         frameDriver.shutdown()
 #if canImport(MetalKit)
         stopRenderLoop()
-        if useMetalRenderer {
-            guard renderOwner.removeMetalRenderer(timeout: 0) else { return false }
-            detachMetalRendererUI()
-            useMetalRenderer = false
-        }
+        renderOwner.retireMetalRenderer(keepingSurfaceAlive: metalView?.layer)
+        removeMetalSurface()
+        useMetalRenderer = false
 #endif
         stopSelectionAutoScrollTimer()
         stopWindowMouseMovedFallback()
@@ -1377,7 +1374,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         overlayScrollerHideTimer?.invalidate()
         overlayScrollerHideTimer = nil
         renderOwner.invalidateSynchronizedOutputWatchdog()
-        uiShutdownState = .stopped
         return true
     }
     
@@ -2253,7 +2249,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
 
     private func updatePointerFlagsFollowing() {
-        let follows = window != nil && uiShutdownState == .active
+        let follows = window != nil && !isUIClosed
             && allowMouseReporting && currentMouseMode != .off
         if follows {
             TerminalView.pointerFlagsViews.add(self)
