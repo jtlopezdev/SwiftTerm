@@ -3335,6 +3335,124 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     {
         userSelectionGesture { selectAll () }
     }
+
+    private func terminalAccessibilityDocument() -> MacTerminalAccessibility {
+        captureAccessibilityViewport().document
+    }
+
+    private typealias AccessibilityLayout = (bufferRow: Int, outcome: TerminalBidi.LayoutOutcome)
+
+    private struct AccessibilityViewport {
+        let snapshot: TerminalContentSnapshot
+        let cursorVisible: Bool
+        let selection: TerminalAccessibilitySelection?
+        let layouts: [AccessibilityLayout]
+
+        var document: MacTerminalAccessibility {
+            MacTerminalAccessibility(snapshot: snapshot, cursorVisible: cursorVisible, selection: selection)
+        }
+    }
+
+    private func captureAccessibilityViewport(includeLayout: Bool = false) -> AccessibilityViewport {
+        withTerminal { terminal in
+            let snapshot = terminal.contentSnapshotLocked(region: .viewport)
+            let buffer = terminal.displayBuffer
+            let selected = selection.flatMap { selection in
+                selection.active ? TerminalAccessibilitySelection(
+                    firstBufferRow: buffer.linesTop, columns: snapshot.dimensions.cols,
+                    start: selection.start, end: selection.end, isBlock: selection.isBlock,
+                    exclusiveEnd: selection.exclusiveEnd) : nil
+            }
+            let layouts = includeLayout ? accessibilityLayouts(for: snapshot, in: terminal) : []
+            return AccessibilityViewport(snapshot: snapshot, cursorVisible: !terminal.cursorHidden,
+                                         selection: selected, layouts: layouts)
+        }
+    }
+
+    private func accessibilityLayouts(for snapshot: TerminalContentSnapshot, in terminal: Terminal)
+        -> [AccessibilityLayout]
+    {
+        let buffer = terminal.displayBuffer
+        var pending: TerminalBidi.DeferredParagraph?
+        return snapshot.rows.map { row in
+            let index = row.absoluteRow - buffer.linesTop
+            if let pending, index <= pending.lastRow {
+                return (index, .pending(pending))
+            }
+            let layout = TerminalBidi.collectLayout(
+                row: index, buffer: buffer, cols: snapshot.dimensions.cols,
+                terminal: terminal, font: fontSet.normal, hostPolicy: bidiHostPolicy)
+            if case .pending(let paragraph) = layout {
+                pending = paragraph
+            }
+            return (index, layout)
+        }
+    }
+
+    private func terminalAccessibilityGeometry() -> (MacTerminalAccessibility, TerminalAccessibilityGrid)? {
+        guard let cellDimension else { return nil }
+        let viewport = captureAccessibilityViewport(includeLayout: true)
+        TerminalBidi.finish(viewport.layouts.compactMap {
+            guard case .pending(let paragraph) = $0.outcome else { return nil }
+            return paragraph
+        })
+        let layouts = viewport.layouts.map { entry in
+            switch entry.outcome {
+            case .resolved(let layout): return layout
+            case .pending(let paragraph): return TerminalBidi.rowLayout(paragraph, row: entry.bufferRow)
+            }
+        }
+        let cellSize = CGSize(width: cellDimension.width, height: cellDimension.height)
+        return (viewport.document, TerminalAccessibilityGrid(bounds: bounds, cellSize: cellSize, layouts: layouts))
+    }
+
+    public override func isAccessibilityElement() -> Bool { true }
+
+    public override func accessibilityRole() -> NSAccessibility.Role? { .textArea }
+
+    public override func accessibilityValue() -> Any? { terminalAccessibilityDocument().text }
+
+    public override func accessibilityNumberOfCharacters() -> Int { terminalAccessibilityDocument().text.length }
+
+    public override func accessibilityVisibleCharacterRange() -> NSRange { terminalAccessibilityDocument().visibleRange }
+
+    public override func accessibilityInsertionPointLineNumber() -> Int {
+        let document = terminalAccessibilityDocument()
+        return document.caret.map { document.line(for: $0) } ?? NSNotFound
+    }
+
+    public override func accessibilitySelectedText() -> String? { terminalAccessibilityDocument().selectedText }
+
+    public override func accessibilitySelectedTextRange() -> NSRange { terminalAccessibilityDocument().selectedRange }
+
+    public override func accessibilitySelectedTextRanges() -> [NSValue]? {
+        terminalAccessibilityDocument().selectedRanges.map { NSValue(range: $0) }
+    }
+
+    public override func accessibilityRange(forLine line: Int) -> NSRange {
+        terminalAccessibilityDocument().range(forLine: line)
+    }
+
+    public override func accessibilityLine(for index: Int) -> Int { terminalAccessibilityDocument().line(for: index) }
+
+    public override func accessibilityRange(for index: Int) -> NSRange { terminalAccessibilityDocument().range(for: index) }
+
+    public override func accessibilityString(for range: NSRange) -> String? { terminalAccessibilityDocument().string(in: range) }
+
+    public override func accessibilityFrame(for range: NSRange) -> NSRect {
+        guard let window, let (document, grid) = terminalAccessibilityGeometry() else { return .zero }
+        let frame = document.frame(for: range, in: grid)
+        guard !frame.isNull else { return .zero }
+        return window.convertToScreen(convert(frame, to: nil))
+    }
+
+    public override func accessibilityRange(for point: NSPoint) -> NSRange {
+        guard let window, let (document, grid) = terminalAccessibilityGeometry() else {
+            return MacTerminalAccessibility.missingRange
+        }
+        let local = convert(window.convertPoint(fromScreen: point), from: nil)
+        return document.range(at: local, in: grid)
+    }
     
     //func undo (sender: Any) {}
     //func redo (sender: Any) {}
