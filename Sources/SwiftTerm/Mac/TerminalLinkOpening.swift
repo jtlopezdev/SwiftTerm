@@ -27,6 +27,13 @@
 #if os(macOS) && !SWIFTTERM_EMBEDDED
 import AppKit
 
+/// An alert and its response handler for a checked terminal link.
+public struct TerminalLinkAlert {
+    public let alert: NSAlert
+    public let window: NSWindow?
+    public let complete: @MainActor (NSApplication.ModalResponse) -> Void
+}
+
 /// Keeps terminal output out of Launch Services until the target is checked.
 @MainActor
 enum TerminalLinkOpening {
@@ -171,12 +178,15 @@ extension TerminalView {
         _ link: String,
         params: [String: String],
         isExplicit: Bool,
-        presentAlert: @escaping TerminalLinkOpening.Presentation = TerminalLinkOpening.present,
+        presentAlert: TerminalLinkOpening.Presentation? = nil,
         open: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
         guard allowsLink(isExplicit: isExplicit) else { return }
+        let present = presentAlert ?? { [weak self] alert, window, completion in
+            self?.presentLinkAlert(TerminalLinkAlert(alert: alert, window: window, complete: completion))
+        }
         let policy = TerminalLinkPolicy(check: { [weak self] link, approved in
-            self?.checkLink(link, isExplicit: isExplicit, presentAlert: presentAlert, approved: approved)
+            self?.checkLink(link, isExplicit: isExplicit, presentAlert: present, approved: approved)
         }, open: open)
         let request = TerminalLinkRequest(link: link, params: params, isExplicit: isExplicit, policy: policy)
         terminalDelegate?.requestOpenLink(source: self, request: request)

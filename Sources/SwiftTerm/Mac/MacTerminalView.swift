@@ -116,6 +116,12 @@ public protocol TerminalHostEventReceiver: Sendable {
  * paste. See <doc:MigratingFrom1To2> for the complete access map.
  */
 open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
+    /// Presents an alert for a checked link activated in this view. Hosts can
+    /// bind the alert to the lifetime of the pane that received the click.
+    open func presentLinkAlert(_ presentation: TerminalLinkAlert) {
+        TerminalLinkOpening.present(presentation.alert, window: presentation.window, completion: presentation.complete)
+    }
+
     let coreGraphicsRenderCache = CoreGraphicsRenderCache()
     let frameCaptureCache = FrameCaptureCache()
 
