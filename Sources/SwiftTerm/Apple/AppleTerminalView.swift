@@ -2008,6 +2008,17 @@ extension TerminalView {
         terminal.observeOscEvents(codes: codes, handler)
     }
 
+    /// Observes OSC events with the bounded payload copies described by
+    /// ``Terminal/observeOscEvents(codes:payloadPrefixLimit:_:)``.
+    @MainActor
+    public func observeOscEvents(
+        codes: Set<Int>? = nil,
+        payloadPrefixLimit: Int,
+        _ handler: @escaping @Sendable (TerminalOscEvent) -> Void
+    ) -> TerminalOscObservation {
+        terminal.observeOscEvents(codes: codes, payloadPrefixLimit: payloadPrefixLimit, handler)
+    }
+
     /// Records the light/dark preference represented by the current palette and optionally
     /// notifies an application that subscribed with `CSI ? 2031 h`.
     ///

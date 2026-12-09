@@ -150,7 +150,7 @@ public struct TerminalOscEvent: Equatable, Sendable {
     /// The numeric OSC command.
     public let code: Int
 
-    /// The bytes after the OSC command and separator.
+    /// The bytes after the OSC command and separator, subject to the observer's prefix limit.
     public let payload: [UInt8]
 
     /// The cursor position when the parser receives this OSC sequence.
@@ -196,10 +196,27 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
         let id: UInt64
         /// The OSC codes to observe, or nil for every code.
         let codes: Set<Int>?
+        let payloadPrefixLimit: Int?
         let handler: @Sendable (TerminalOscEvent) -> Void
 
         func accepts(_ code: Int) -> Bool {
             codes?.contains(code) ?? true
+        }
+
+        func retainedByteCount(_ count: Int) -> Int {
+            guard let payloadPrefixLimit, count > payloadPrefixLimit else { return count }
+            return payloadPrefixLimit + 1
+        }
+
+        func deliver(_ event: TerminalOscEvent) {
+            let count = retainedByteCount(event.payload.count)
+            if count < event.payload.count {
+                handler(TerminalOscEvent(code: event.code,
+                                         payload: Array(event.payload.prefix(count)),
+                                         cursor: event.cursor))
+            } else {
+                handler(event)
+            }
         }
     }
 
@@ -220,18 +237,20 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
 
     func observe(
         codes: Set<Int>? = nil,
+        payloadPrefixLimit: Int? = nil,
         _ handler: @escaping @Sendable (TerminalOscEvent) -> Void
     ) -> TerminalOscObservation {
+        let limit = payloadPrefixLimit.map { max(0, $0) }
 #if SWIFTTERM_EMBEDDED
         let id = state.nextID
         state.nextID &+= 1
-        state.registrations.append(Registration(id: id, codes: codes, handler: handler))
+        state.registrations.append(Registration(id: id, codes: codes, payloadPrefixLimit: limit, handler: handler))
         return TerminalOscObservation { [self] in cancel(id: id) }
 #else
         let id = state.withLock { state in
             let id = state.nextID
             state.nextID &+= 1
-            state.registrations.append(Registration(id: id, codes: codes, handler: handler))
+            state.registrations.append(Registration(id: id, codes: codes, payloadPrefixLimit: limit, handler: handler))
             registrationCount.store(state.registrations.count)
             return id
         }
@@ -251,12 +270,13 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
         let registrations = state.withLock { $0.registrations.filter { $0.accepts(code) } }
 #endif
         guard !registrations.isEmpty else { return }
-        let event = TerminalOscEvent(code: code, payload: Array(payload), cursor: cursor)
+        let count = registrations.reduce(0) { max($0, $1.retainedByteCount(payload.count)) }
+        let event = TerminalOscEvent(code: code, payload: Array(payload.prefix(count)), cursor: cursor)
 
 #if SWIFTTERM_EMBEDDED
         for registration in registrations {
             if state.registrations.contains(where: { $0.id == registration.id }) {
-                registration.handler(event)
+                registration.deliver(event)
             }
         }
 #else
@@ -266,7 +286,7 @@ final class TerminalOscEventDispatcher: @unchecked Sendable {
                     state.registrations.contains { $0.id == registration.id }
                 }
                 if isActive {
-                    registration.handler(event)
+                    registration.deliver(event)
                 }
             }
         }

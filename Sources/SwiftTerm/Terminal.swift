@@ -1891,6 +1891,18 @@ open class Terminal {
         oscEventDispatcher.observe(codes: codes, handler)
     }
 
+    /// Observes OSC events with bounded payload copies. A payload over
+    /// `payloadPrefixLimit` delivers the prefix plus one byte to indicate overflow.
+    /// Negative limits are treated as zero. Ordering and cancellation match
+    /// ``observeOscEvents(codes:_:)``.
+    public func observeOscEvents(
+        codes: Set<Int>? = nil,
+        payloadPrefixLimit: Int,
+        _ handler: @escaping @Sendable (TerminalOscEvent) -> Void
+    ) -> TerminalOscObservation {
+        oscEventDispatcher.observe(codes: codes, payloadPrefixLimit: payloadPrefixLimit, handler)
+    }
+
     /// Enqueues one copied event before synchronous parser dispatch continues.
     func publishOscEvent(code: Int, payload: ArraySlice<UInt8>) {
         oscEventDispatcher.publish(
