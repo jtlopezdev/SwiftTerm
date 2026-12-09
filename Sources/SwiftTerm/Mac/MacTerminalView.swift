@@ -1378,7 +1378,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     func setupOptions ()
     {
         setupOptions (width: getEffectiveWidth (size: bounds.size), height: bounds.height)
-        layer?.backgroundColor = nativeBackgroundColor.cgColor
+        updateBackingLayerBackground()
     }
 
     /// This controls whether the backspace should send ^? or ^H, the default is ^?
@@ -1394,6 +1394,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         settingFg = true
         _nativeFg = newValue
         terminal.foregroundColor = newValue.getTerminalColor()
+        if reverseColorsActiveValue() {
+            updateBackingLayerBackground()
+        }
         refreshCachedViewState()
         settingFg = false
     }
@@ -1422,12 +1425,51 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// stays clear so the color is not painted twice.
     func updateBackingLayerBackground()
     {
-        let background = effectiveNativeBackgroundColor
-        let isOpaque = background.cgColor.alpha >= 1.0
+        let background = resolvedEffectiveBackground
+        committedEffectiveBackground = background
+        let isOpaque = background.alpha >= 1.0
         metalView?.layer?.isOpaque = isOpaque
         let layerPaintsBackground = isOpaque || (metalView == nil && !translucentCellBackgrounds)
         layer?.backgroundColor = layerPaintsBackground
-            ? background.cgColor : NSColor.clear.cgColor
+            ? background : NSColor.clear.cgColor
+        if let observer = effectiveBackgroundObserver, observer.lastReported != background {
+            eventQueue.post(.effectiveBackgroundChanged, allowInlineDelivery: false)
+        }
+    }
+
+    /// The default background with reverse video and the view's effective
+    /// appearance applied. Independent of which layer paints the background.
+    public var effectiveBackgroundColor: NSColor {
+        NSColor(cgColor: committedEffectiveBackground ?? resolvedEffectiveBackground)
+            ?? effectiveNativeBackgroundColor
+    }
+
+    /// Reports changes to the effective background on the main actor, outside
+    /// the terminal lock. Install a handler to observe future changes, and
+    /// read ``effectiveBackgroundColor`` for the current value.
+    public final func setEffectiveBackgroundChangeHandler(
+        _ handler: (@MainActor @Sendable () -> Void)?
+    ) {
+        effectiveBackgroundObserver = handler.map {
+            EffectiveBackgroundObserver(handler: $0, lastReported: committedEffectiveBackground)
+        }
+    }
+
+    private var resolvedEffectiveBackground: CGColor {
+        let color = effectiveNativeBackgroundColor
+        var resolved: CGColor?
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = color.cgColor
+        }
+        return resolved ?? color.cgColor
+    }
+
+    private func deliverEffectiveBackgroundChange() {
+        guard var observer = effectiveBackgroundObserver, let current = committedEffectiveBackground,
+              current != observer.lastReported else { return }
+        observer.lastReported = current
+        effectiveBackgroundObserver = observer
+        observer.handler()
     }
 
     func setNativeForegroundColorFromTerminal (_ newValue: NSColor)
@@ -4459,6 +4501,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// Applies one coalesced event. Main thread.
     func applyTerminalEvent (_ event: TerminalEvent) {
         switch event {
+        case .effectiveBackgroundChanged:
+            deliverEffectiveBackgroundChange()
         case .bufferActivated:
             updateScroller()
         case .mouseModeChanged:
@@ -4789,6 +4833,16 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// `LocalProcessTerminalView` sets it to true. A local shell can still
     /// start a remote session, for example with ssh; SwiftTerm cannot see that.
     public var resolvesLinksAgainstShellDirectory = false
+
+    // Colors for host presentation advance with the renderer's main-actor
+    // update, even when the parse thread has already flipped reverse video.
+    private var committedEffectiveBackground: CGColor?
+    private var effectiveBackgroundObserver: EffectiveBackgroundObserver?
+
+    private struct EffectiveBackgroundObserver {
+        let handler: @MainActor @Sendable () -> Void
+        var lastReported: CGColor?
+    }
 }
 
 extension TerminalView: @MainActor NSTextInputClient {}

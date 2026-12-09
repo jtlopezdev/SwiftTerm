@@ -39,6 +39,10 @@ enum TerminalEvent: Int, CaseIterable, Sendable {
     case mouseModeChanged = 1
     /// A BEL was received. Collapsing matches the debounce that follows it.
     case bell = 2
+#if os(macOS)
+    /// The host's effective background color may have changed.
+    case effectiveBackgroundChanged = 5
+#endif
     /// Current program status changed. The view stores the latest snapshot.
     case programStatusChanged = 3
 #if os(macOS)
