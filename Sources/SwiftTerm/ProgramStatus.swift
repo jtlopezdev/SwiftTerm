@@ -83,6 +83,13 @@ struct TerminalProgramStatusStore {
     }
 }
 
+/// Decoded OSC 7501 changes and actual prompt/process boundaries.
+public enum TerminalProgramStatusChange: Equatable, Sendable {
+    case report(TerminalProgramStatus)
+    case clear(id: String)
+    case clearActive
+}
+
 extension Terminal {
     /// Current records, in order from the oldest update to the newest update.
     /// Hold `terminalLock` when you read or change terminal state.
@@ -97,6 +104,7 @@ extension Terminal {
 
     /// Removes a record and its descendants. An empty id removes all records.
     public func clearProgramStatus(id: String = "") {
+        guard tdel?.handleProgramStatus(source: self, change: .clear(id: id)) != true else { return }
         if programStatusStore.clear(id: id) { programStatusDidChange() }
     }
 
@@ -104,6 +112,7 @@ extension Terminal {
     /// Working and blocked records are removed. Other records remain.
     /// Hold `terminalLock`, as for other direct terminal operations.
     public func programStatusProcessExited() {
+        guard tdel?.handleProgramStatus(source: self, change: .clearActive) != true else { return }
         if programStatusStore.removeActiveRecords() { programStatusDidChange() }
     }
 
@@ -125,6 +134,7 @@ extension Terminal {
         if report.clear {
             clearProgramStatus(id: report.id)
         } else if let record = report.record {
+            guard tdel?.handleProgramStatus(source: self, change: .report(record)) != true else { return }
             programStatusStore.replace(record)
             programStatusDidChange()
         }

@@ -317,6 +317,13 @@ public protocol TerminalDelegate: AnyObject {
     /// The default implementation does nothing. The terminal lock is held
     /// when a host feeds or changes the terminal under that lock.
     func programStatusChanged(source: Terminal, records: [TerminalProgramStatus])
+
+    /// Handles a decoded change in parser order in place of the built-in store.
+    /// Return false to use SwiftTerm's store. The callback must not call the terminal.
+    func handleProgramStatus(source: Terminal, change: TerminalProgramStatusChange) -> Bool
+
+    /// Receives user interaction in order with parser events under the terminal lock.
+    func terminalDidReceiveUserInput(source: Terminal)
     
     /**
      * Invoked to create an image from an RGBA buffer at the current cursor position
@@ -3134,7 +3141,8 @@ open class Terminal {
     /// for hosts that forward pointer clicks (do not delete that hop as dead
     /// code — it is the submission heuristic that keeps clicks from injecting
     /// into a running program).
-    func registerUserInput(_ data: ArraySlice<UInt8>) {
+    func registerUserInput(_ data: ArraySlice<UInt8>, reportsUserInput: Bool = true) {
+        if reportsUserInput && !data.isEmpty { tdel?.terminalDidReceiveUserInput(source: self) }
         // A wrong suspension costs one dead click; a wrong arm injects bytes
         // into a child process. Heuristics only ever move toward `submitted`,
         // never toward `armed`; the next OSC 133 `B` re-arms.
@@ -3550,6 +3558,7 @@ open class Terminal {
                 // Absolute rows are reported clamped to the viewport.
                 y = min(max(position.row - buffer.yBase + 1, 1), rows)
             }
+            tdel?.terminalDidReceiveUserInput(source: self)
             sendResponse("\u{1b}[<0;\(x);\(y)M")
             return true
         case .cursorKeys(let strategy):
@@ -3565,6 +3574,7 @@ open class Terminal {
                 return false
             }
             // One concatenated write per click.
+            tdel?.terminalDidReceiveUserInput(source: self)
             sendRepeatedSemanticSequence(data)
             return true
         }
@@ -9424,6 +9434,10 @@ open class Terminal {
      */
     public func sendEvent (buttonFlags: Int, x: Int, y: Int, pixelX: Int, pixelY: Int)
     {
+        // Report button and wheel input. Motion and releases do not count.
+        let isMotion = buttonFlags & 32 != 0
+        let isRelease = buttonFlags & (64 | 3) == 3
+        if !isMotion && !isRelease { tdel?.terminalDidReceiveUserInput(source: self) }
         sendResponse(mouseEventBytes(buttonFlags: buttonFlags, x: x, y: y,
                                      pixelX: pixelX, pixelY: pixelY))
     }
@@ -10761,6 +10775,10 @@ public extension TerminalDelegate {
 
     func programStatusChanged(source: Terminal, records: [TerminalProgramStatus]) {
     }
+
+    func handleProgramStatus(source: Terminal, change: TerminalProgramStatusChange) -> Bool { false }
+
+    func terminalDidReceiveUserInput(source: Terminal) {}
     
     func createImageFromBitmap (source: Terminal, bytes: inout [UInt8], width: Int, height: Int){
     }

@@ -1318,7 +1318,7 @@ private final class TerminalInputMainActorDelivery: Sendable {
 /// the current checked transport sink.
 public final class TerminalInputSender: Sendable {
     private struct State: Sendable {
-        var registerInput: (@Sendable ([UInt8]) -> Void)?
+        var registerInput: (@Sendable ([UInt8], Bool) -> Void)?
         var notifyUI: (@MainActor @Sendable () -> Void)?
         var deliver: (@Sendable ([UInt8]) -> Void)?
         var deliverOnMain: (@MainActor @Sendable ([UInt8]) -> Void)?
@@ -1328,7 +1328,7 @@ public final class TerminalInputSender: Sendable {
 
     @MainActor
     fileprivate func configure(
-        registerInput: @escaping @Sendable ([UInt8]) -> Void,
+        registerInput: @escaping @Sendable ([UInt8], Bool) -> Void,
         notifyUI: @escaping @MainActor @Sendable () -> Void,
         deliver: @escaping @Sendable ([UInt8]) -> Void,
         deliverOnMain: @escaping @MainActor @Sendable ([UInt8]) -> Void
@@ -1355,12 +1355,16 @@ public final class TerminalInputSender: Sendable {
     /// Calls from concurrent threads need external ordering when byte order
     /// between those threads matters.
     public func send(data: ArraySlice<UInt8>) {
+        send(data: data, reportsUserInput: true)
+    }
+
+    func send(data: ArraySlice<UInt8>, reportsUserInput: Bool) {
         let bytes = Array(data)
         let handlers = state.withLock {
             (register: $0.registerInput, notify: $0.notifyUI,
              deliver: $0.deliver, deliverOnMain: $0.deliverOnMain)
         }
-        handlers.register?(bytes)
+        handlers.register?(bytes, reportsUserInput)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 handlers.notify?()
@@ -1615,7 +1619,9 @@ extension TerminalView {
         }
         let mainDelivery = TerminalInputMainActorDelivery(sink: deliverOnMain)
         inputSender.configure(
-            registerInput: { bytes in owner.registerUserInput(bytes) },
+            registerInput: { bytes, reportsUserInput in
+                owner.registerUserInput(bytes, reportsUserInput: reportsUserInput)
+            },
             notifyUI: notifyUI,
             deliver: { bytes in mainDelivery.enqueue(bytes) },
             deliverOnMain: { bytes in mainDelivery.enqueue(bytes) })
@@ -2652,11 +2658,15 @@ extension TerminalView {
     
     public nonisolated func hostCurrentDirectoryUpdated (source: Terminal)
     {
+#if os(macOS)
+        eventQueue.post(.hostCurrentDirectoryChanged)
+#else
         let directory = source.hostCurrentDirectory
         onMain { [weak self] in
             guard let self else { return }
             self.terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
         }
+#endif
     }
 
     public nonisolated func hostCurrentDocumentUpdated (source: Terminal)

@@ -41,6 +41,10 @@ enum TerminalEvent: Int, CaseIterable, Sendable {
     case bell = 2
     /// Current program status changed. The view stores the latest snapshot.
     case programStatusChanged = 3
+#if os(macOS)
+    /// The view refreshes the current directory from the terminal on delivery.
+    case hostCurrentDirectoryChanged = 4
+#endif
 
     fileprivate var mask: UInt32 { 1 << UInt32(rawValue) }
 }
@@ -82,7 +86,7 @@ final class TerminalEventQueue: Sendable {
     /// Records an event. Safe on any thread, and cheap enough for the parse
     /// path: one lock, one bitwise or, and at most one dispatch per drain
     /// window.
-    func post(_ event: TerminalEvent) {
+    func post(_ event: TerminalEvent, allowInlineDelivery: Bool = true) {
         // Deliver inline when the caller is already on the main thread, nothing
         // is queued ahead of this event, and the view says it is safe. This
         // keeps the long-standing synchronous behaviour for hosts that call
@@ -92,7 +96,7 @@ final class TerminalEventQueue: Sendable {
         // The "nothing queued ahead" test matters — delivering inline past
         // pending events would reorder them.
         let inlineGate = state.withLock { $0.canDeliverInline }
-        let canDeliverNow = Thread.isMainThread && MainActor.assumeIsolated {
+        let canDeliverNow = allowInlineDelivery && Thread.isMainThread && MainActor.assumeIsolated {
             inlineGate?() == true
         }
         if canDeliverNow {

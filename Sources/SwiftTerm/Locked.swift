@@ -26,6 +26,14 @@ final class Locked<Value>: @unchecked Sendable {
         self.value = value
     }
 
+    /// Copies the value for use outside the lock. Generic inout writeback
+    /// can add another reabstraction layer to a stored function on each read.
+    func snapshot() -> Value where Value: Sendable {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
     @discardableResult
     func withLock<Result> (_ body: (inout Value) throws -> Result) rethrows -> Result {
         lock.lock()

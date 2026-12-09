@@ -241,6 +241,22 @@ public class LocalProcess {
     /// signals the caller's own process group.
     public var shellPid: pid_t { session.withLock { $0.shellPid } }
 
+    /// Reads the shell and foreground groups while the PTY is still published.
+    /// The reader is safe on the parser thread and does not retain the process.
+    public func makeForegroundProcessReader() -> @Sendable () -> (
+        shellPID: pid_t, shellGroup: pid_t, foregroundGroup: pid_t
+    )? {
+        { [session] in
+            session.withLock { state in
+                guard state.shellPid > 0, let descriptor = state.publishedPrimary else { return nil }
+                let shellGroup = getpgid(state.shellPid)
+                let foregroundGroup = tcgetpgrp(descriptor)
+                guard shellGroup > 0, foregroundGroup > 0 else { return nil }
+                return (state.shellPid, shellGroup, foregroundGroup)
+            }
+        }
+    }
+
     /// Bounds the output drain between child exit and the termination callback.
     /// A timed-out drain can drop output that has not yet been delivered, and
     /// with direct delivery it can leave one `dataReceived` still in flight

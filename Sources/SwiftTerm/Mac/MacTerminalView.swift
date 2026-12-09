@@ -76,6 +76,19 @@ private final class OverlayScrollerIndicator: NSView {
     }
 }
 
+/// Events delivered to the terminal host in parser and input order.
+public enum TerminalHostEvent: Equatable, Sendable {
+    case title(String)
+    case programStatus(TerminalProgramStatusChange)
+    case userInput
+}
+
+public protocol TerminalHostEventReceiver: Sendable {
+    /// Runs under the terminal lock. Return true to refresh host status.
+    /// The receiver must not call APIs that acquire the terminal lock.
+    func receive(_ event: TerminalHostEvent) -> Bool
+}
+
 /**
  * TerminalView provides an AppKit front-end to the `Terminal` termininal emulator.
  * It is up to a subclass to either wire the terminal emulator to a remote terminal
@@ -4375,6 +4388,43 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// Coalescing channel for idempotent notifications (io-gaps.md G6).
     nonisolated let eventQueue = TerminalEventQueue()
     nonisolated let programStatusState = Locked<[TerminalProgramStatus]>([])
+    nonisolated private let hostEventReceiver = Locked<(any TerminalHostEventReceiver)?>(nil)
+
+    /// Install before feeding output to use the receiver in place of the built-in status store.
+    /// Replacement takes effect between receipts, under the terminal lock.
+    public func setHostEventReceiver(_ receiver: any TerminalHostEventReceiver) {
+        let retired = withTerminal { _ in
+            hostEventReceiver.withLock { current in
+                let retired = current
+                current = receiver
+                return retired
+            }
+        }
+        // A retired receiver may use the terminal during deinitialization.
+        withExtendedLifetime(retired) {}
+    }
+
+    private nonisolated func receiveHostEvent(_ event: TerminalHostEvent) -> Bool? {
+        hostEventReceiver.snapshot()?.receive(event)
+    }
+
+    public nonisolated func handleProgramStatus(source: Terminal, change: TerminalProgramStatusChange) -> Bool {
+        guard let refresh = receiveHostEvent(.programStatus(change)) else { return false }
+        if refresh { eventQueue.post(.programStatusChanged) }
+        return true
+    }
+
+    /// Updates host status while parsing is excluded. The callback must not
+    /// call the terminal and should return true to refresh the UI.
+    public func updateHostProgramStatus(_ update: () -> Bool) {
+        withTerminal { _ in
+            if update() { eventQueue.post(.programStatusChanged) }
+        }
+    }
+
+    public nonisolated func terminalDidReceiveUserInput(source: Terminal) {
+        if receiveHostEvent(.userInput) == true { eventQueue.post(.programStatusChanged) }
+    }
 
     /// Set by `updateScroller`, applied by `frameTick` under the lock.
 
@@ -4421,6 +4471,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             deliverBell()
         case .programStatusChanged:
             terminalDelegate?.programStatusChanged(source: self, records: programStatusRecords)
+        case .hostCurrentDirectoryChanged:
+            let directory = withTerminal { $0.hostCurrentDirectory }
+            terminalDelegate?.hostCurrentDirectoryUpdate(source: self, directory: directory)
         }
     }
 
@@ -4490,10 +4543,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     public nonisolated func setTerminalTitle(source: Terminal, title: String) {
+        let statusChanged = receiveHostEvent(.title(title)) == true
         let capturedTitle = title
         onMain { [weak self] in
             guard let self else { return }
             self.terminalDelegate?.setTerminalTitle(source: self, title: capturedTitle)
+            if statusChanged { self.eventQueue.post(.programStatusChanged, allowInlineDelivery: false) }
         }
     }
     
@@ -4765,7 +4820,7 @@ extension TerminalView: TerminalKeyboardHost {
     }
 
     public func keyboardRouter(send event: TerminalKeyEvent, bytes: [UInt8]) {
-        send(bytes)
+        inputSender.send(data: bytes[...], reportsUserInput: event.event.eventType != .release)
     }
 
     public func keyboardRouter(send bytes: [UInt8]) {

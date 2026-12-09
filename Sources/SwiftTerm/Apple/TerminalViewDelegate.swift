@@ -62,7 +62,7 @@ public protocol TerminalViewDelegate: AnyObject {
     func setTerminalTitle(source: TerminalView, title: String)
   
     /**
-     * Invoked when the OSC command 7 for "current directory has changed" command is sent
+     * Delivers the current directory from OSC 7. On macOS, pending updates can coalesce.
      */
     func hostCurrentDirectoryUpdate (source: TerminalView, directory: String?)
     

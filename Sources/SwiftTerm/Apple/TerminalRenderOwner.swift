@@ -311,12 +311,12 @@ final class TerminalRenderOwner: Sendable {
     }
 
     /// Registers user input under the same owner and terminal locks as feed.
-    func registerUserInput(_ bytes: [UInt8]) {
+    func registerUserInput(_ bytes: [UInt8], reportsUserInput: Bool) {
         guard let terminal = currentSession()?.terminal else { return }
         precondition(!terminal.terminalLock.isLockedByCurrentThread,
                      "Input cannot be sent from a terminal callback")
         terminal.terminalLock.withLock {
-            terminal.registerUserInput(bytes[...])
+            terminal.registerUserInput(bytes[...], reportsUserInput: reportsUserInput)
         }
     }
 
