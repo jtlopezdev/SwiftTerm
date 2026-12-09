@@ -254,6 +254,48 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             refreshKittyClipboardCapabilities()
         }
     }
+    public typealias TextPasteApproval = (
+        requirements: @MainActor @Sendable (String) -> (bracketed: Bool, unbracketed: Bool),
+        confirm: @MainActor @Sendable (String, @escaping @MainActor (Bool) -> Void) -> Void
+    )
+
+    /// The requirements add host checks to the encoder's checks. Both host
+    /// callbacks run on the main actor outside the terminal lock. An approval
+    /// applies once to the same text, terminal, and paste mode. The host checks
+    /// that the paste still targets the original running program.
+    public final var textPasteApproval: TextPasteApproval?
+
+    public typealias ClipboardReadDelivery =
+        @MainActor @Sendable (@escaping @MainActor (Data?) -> Void) -> Void
+
+    public typealias ClipboardReadRequestHandler = @Sendable (String) -> ClipboardReadDelivery?
+
+    /// Keeps the calling convention stable when a retrieved handler is installed again.
+    private struct ClipboardReadHandlerState: Sendable {
+        let handler: ClipboardReadRequestHandler?
+    }
+
+    private nonisolated let clipboardReadRequestHandlerStorage =
+        Locked(ClipboardReadHandlerState(handler: nil))
+
+    /// Prepares an OSC 52 read at receipt under the terminal lock and outside
+    /// the handler storage lock. Preparation must not acquire the terminal lock.
+    /// A returned delivery runs later on the main actor and can reply once.
+    /// Returning nil discards the request. A nil handler keeps delegate behavior.
+    public final var clipboardReadRequestHandler: ClipboardReadRequestHandler? {
+        get { clipboardReadRequestHandlerStorage.snapshot().handler }
+        set {
+            let retired = withTerminal { _ in
+                clipboardReadRequestHandlerStorage.withLock { current in
+                    let retired = current
+                    current = ClipboardReadHandlerState(handler: newValue)
+                    return retired
+                }
+            }
+            withExtendedLifetime(retired) {}
+        }
+    }
+
     /// If true, the caret view will show different shapes depending on the focus
     /// otherwise, it will behave like it is focused
     public var caretViewTracksFocus: Bool {
@@ -1379,7 +1421,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         if settingFg { return }
         // An asynchronous echo must not apply once the model has moved on to a different color.
         // setupOptions broadcasts the defaults on every pass, and that echo can land on main after a host installed its own palette.
-        if let terminal, withTerminal({ $0.foregroundColor }) != newValue.getTerminalColor() { return }
+        if terminal != nil, withTerminal({ $0.foregroundColor }) != newValue.getTerminalColor() { return }
         settingFg = true
         _nativeFg = newValue
         refreshCachedViewState()
@@ -1391,7 +1433,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         if settingBg { return }
         // Stale-echo guard, see setNativeForegroundColorFromTerminal.
         // The setup-time default stamp used to echo a black background that overwrote a host background for one frame.
-        if let terminal, withTerminal({ $0.backgroundColor }) != newValue.getTerminalColor() { return }
+        if terminal != nil, withTerminal({ $0.backgroundColor }) != newValue.getTerminalColor() { return }
         settingBg = true
         // The terminal model stores RGB only. Keep the host opacity when its
         // asynchronous color callback reconstructs an opaque native color.
@@ -1847,9 +1889,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// reports the same event, for hosts that use a different policy.
     public var copyOnSelect: CopyOnSelectMode = .off
 
-    /// The system clipboard that the Copy and Paste commands use. Tests
-    /// replace it.
-    var selectionPasteboard: NSPasteboard = .general
+    /// The pasteboard that the Copy and Paste commands use. Hosts can supply
+    /// a different pasteboard, for example for an isolated terminal session.
+    public final var selectionPasteboard: NSPasteboard = .general
 
     /// The primary selection that ``pastePrimarySelection()`` reads. Tests
     /// replace it.
@@ -4565,13 +4607,42 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
     
     public nonisolated func clipboardCopy(source: Terminal, content: Data) {
-        let capturedContent = content
+        let sourceID = ObjectIdentifier(source)
         onMain { [weak self] in
-            guard let self else { return }
-            self.terminalDelegate?.clipboardCopy(source: self, content: capturedContent)
+            guard let self, let terminal = self.terminal,
+                  ObjectIdentifier(terminal) == sourceID else { return }
+            self.terminalDelegate?.clipboardCopy(source: self, content: content)
         }
     }
     
+    public nonisolated func clipboardReadRequest(source: Terminal, selection: String) -> Bool {
+        guard let handler = clipboardReadRequestHandlerStorage.snapshot().handler else {
+            return false
+        }
+        // Some applications provide several selection identifiers in priority
+        // order. Echo only OSC 52 selector characters into the response.
+        guard selection.utf8.allSatisfy({ (0x30...0x37).contains($0) || [0x63, 0x70, 0x71, 0x73].contains($0) }) else {
+            return true
+        }
+        guard let deliver = handler(selection) else { return true }
+        let sourceID = ObjectIdentifier(source)
+        onMain { [weak self] in
+            guard let self, let terminal = self.terminal,
+                  ObjectIdentifier(terminal) == sourceID else { return }
+            var awaitingReply = true
+            deliver { [weak self] content in
+                guard awaitingReply else { return }
+                awaitingReply = false
+                guard let self, let terminal = self.terminal,
+                      ObjectIdentifier(terminal) == sourceID, let content else { return }
+                let base64 = content.base64EncodedString()
+                let reply = Array("\u{1b}]52;\(selection);\(base64)\u{1b}\\".utf8)
+                self.terminalDelegate?.send(source: self, data: reply[...])
+            }
+        }
+        return true
+    }
+
     public nonisolated func clipboardRead(source: Terminal) -> Data? {
         if Thread.isMainThread && !source.terminalLock.isLockedByCurrentThread {
             return MainActor.assumeIsolated {
@@ -4588,7 +4659,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             }
             let base64 = content.base64EncodedString()
             let reply = Array("\u{1b}]52;\(selectionChars);\(base64)\u{1b}\\".utf8)
-            self.send(data: reply[...])
+            self.terminalDelegate?.send(source: self, data: reply[...])
         }
         return nil
     }
@@ -4826,7 +4897,8 @@ extension TerminalView {
         }
         var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
         guard gethostname(&buffer, buffer.count - 1) == 0 else { return false }
-        return shortName(host) == shortName(String(cString: buffer))
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return shortName(host) == shortName(String(decoding: bytes, as: UTF8.self))
     }
 }
 

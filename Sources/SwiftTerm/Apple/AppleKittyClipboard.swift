@@ -130,18 +130,53 @@ extension TerminalView {
     /// paste mode, and sanitized the same way clipboard text is, so a host
     /// can feed the terminal content that did not come from the pasteboard -
     /// a dropped file's path, for instance - without it being seen as typed
-    /// input. A paste that the safety policy rejected is sent again with the
-    /// policy relaxed.
+    /// input. The macOS host can add approval requirements and handle rejections
+    /// through the text paste approval hook. Without a hook rejection is retried
+    /// as before.
     @MainActor
     public func pasteText(_ text: String) {
         ensureCaretIsVisible()
         let request = TerminalPasteRequest(text: text)
-        var result = withTerminal { $0.paste(request) }
-        if result == .rejected {
-            result = withTerminal { $0.paste(request, allowUnsafe: true) }
+#if os(macOS)
+        if let approval = textPasteApproval {
+            pasteTextRequiringApproval(text, request: request, approval: approval)
+            return
         }
-        _ = result
+#endif
+        if withTerminal({ $0.paste(request) }) == .rejected {
+            _ = withTerminal { $0.paste(request, allowUnsafe: true) }
+        }
     }
+
+#if os(macOS)
+    @MainActor
+    private func pasteTextRequiringApproval(
+        _ text: String,
+        request: TerminalPasteRequest,
+        approval: TextPasteApproval
+    ) {
+        let requirements = approval.requirements(text)
+        let (sourceID, bracketed, result) = withTerminal { terminal in
+            let bracketed = terminal.bracketedPasteMode
+            let requiresApproval = bracketed ? requirements.bracketed : requirements.unbracketed
+            let result: TerminalPasteResult = requiresApproval ? .rejected : terminal.paste(request)
+            return (ObjectIdentifier(terminal), bracketed, result)
+        }
+        guard result == .rejected else { return }
+
+        var awaitingDecision = true
+        approval.confirm(text) { [weak self] approved in
+            guard awaitingDecision else { return }
+            awaitingDecision = false
+            guard approved, let self else { return }
+            self.withTerminal { terminal in
+                guard ObjectIdentifier(terminal) == sourceID,
+                      terminal.bracketedPasteMode == bracketed else { return }
+                _ = terminal.paste(request, allowUnsafe: true)
+            }
+        }
+    }
+#endif
 
     // MARK: Snapshots
 
