@@ -42,9 +42,32 @@ private final class LocalProcessChildReaper: @unchecked Sendable {
 
     private let lock = NSLock()
     private var signalAllowed = true
+    private var didSendTerminate = false
+    private var didScheduleKill = false
 
     init(pid: pid_t) {
         self.pid = pid
+    }
+
+    var hasReapedChild: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !signalAllowed
+    }
+
+    func terminate(escalatingAfter delay: TimeInterval?) {
+        lock.lock()
+        if signalAllowed && !didSendTerminate {
+            didSendTerminate = true
+            kill(pid, SIGTERM)
+        }
+        let shouldEscalate = signalAllowed && delay != nil && !didScheduleKill
+        if shouldEscalate { didScheduleKill = true }
+        lock.unlock()
+        guard shouldEscalate, let delay else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            self.signal(SIGKILL)
+        }
     }
 
     func signal(_ signal: Int32) {
@@ -104,13 +127,30 @@ private final class LocalProcessChildReaper: @unchecked Sendable {
 #endif
 }
 
+/// Observes one child's reaping without retaining its terminal or process view.
+public struct LocalProcessTermination: Sendable {
+    fileprivate let reaper: LocalProcessChildReaper
+
+    public var isComplete: Bool { reaper.hasReapedChild }
+}
+
+private enum LocalProcessTerminationRequest {
+    case graceful
+    case escalating(TimeInterval)
+
+    var escalationDelay: TimeInterval? {
+        guard case .escalating(let delay) = self else { return nil }
+        return delay
+    }
+}
+
 /// Mutable process resources that must change as one lifecycle transaction.
 private struct LocalProcessSessionState {
     var generation: UInt64 = 0
     var phase: LocalProcessPhase = .idle
     var childfd: Int32 = -1
     var shellPid: pid_t = 0
-    var terminateRequestedDuringStart = false
+    var terminationDuringStart: LocalProcessTerminationRequest?
     var reaper: LocalProcessChildReaper?
     var pipeline: TerminalIOPipeline?
     var writeChannel: DispatchIO?
@@ -266,7 +306,7 @@ public class LocalProcess {
         set { session.withLock { $0.drainTimeout = newValue } }
     }
 
-    /// Sets the delay before deinitialization escalates from SIGTERM to SIGKILL.
+    /// The delay before forced shutdown or deinitialization escalates to SIGKILL.
     public var killEscalationDelay: TimeInterval {
         get { session.withLock { $0.killEscalationDelay } }
         set { session.withLock { $0.killEscalationDelay = newValue } }
@@ -510,12 +550,7 @@ public class LocalProcess {
 #endif
 
         if let reaper = resources.reaper {
-            reaper.signal(SIGTERM)
-            DispatchQueue.global(qos: .utility).asyncAfter(
-                deadline: .now() + resources.killEscalationDelay
-            ) {
-                reaper.signal(SIGKILL)
-            }
+            reaper.terminate(escalatingAfter: resources.killEscalationDelay)
             let writeChannel = resources.writeChannel
             Self.startChildWaiter {
                 _ = reaper.wait()
@@ -630,7 +665,7 @@ public class LocalProcess {
 
     private func finishLaunchFailure(_ error: LocalProcessError, notify: Bool) {
         let generation = session.withLock { state -> UInt64 in
-            state.terminateRequestedDuringStart = false
+            state.terminationDuringStart = nil
             state.generation &+= 1
             state.phase = notify ? .windingDown : .idle
             return state.generation
@@ -704,21 +739,23 @@ public class LocalProcess {
         let launch = session.withLock { state -> (
             generation: UInt64,
             reaper: LocalProcessChildReaper,
-            terminateRequested: Bool
+            termination: LocalProcessTerminationRequest?
         ) in
             state.generation &+= 1
             // Honor a terminate() that raced this launch during .starting:
             // the child is published already terminating and is signaled
             // below, once the exit trigger is armed.
-            let terminateRequested = state.terminateRequestedDuringStart
-            state.terminateRequestedDuringStart = false
-            state.phase = terminateRequested ? .terminating : .running
+            let termination = state.terminationDuringStart
+        // Reaping must progress while an AppKit host is waiting for its quit
+        // reply in a modal run loop. The delegate still uses dispatchQueue.
+            state.terminationDuringStart = nil
+            state.phase = termination == nil ? .running : .terminating
             state.shellPid = shellPid
             state.childfd = childfd
             state.writeChannel = writeChannel
             let reaper = LocalProcessChildReaper(pid: shellPid)
             state.reaper = reaper
-            return (state.generation, reaper, terminateRequested)
+            return (state.generation, reaper, termination)
         }
 
         let pipeline = TerminalIOPipeline(
@@ -728,7 +765,7 @@ public class LocalProcess {
 
 #if os(macOS)
         let childMonitor: DispatchSourceProcess? = DispatchSource.makeProcessSource(
-            identifier: shellPid, eventMask: .exit, queue: dispatchQueue)
+            identifier: shellPid, eventMask: .exit, queue: .global(qos: .utility))
         session.withLock { $0.childMonitor = childMonitor }
         if let childMonitor {
             // Install the handler before activating the source. NOTE_EXIT is
@@ -771,8 +808,8 @@ public class LocalProcess {
         }
 #endif
 
-        if launch.terminateRequested {
-            launch.reaper.signal(SIGTERM)
+        if let termination = launch.termination {
+            launch.reaper.terminate(escalatingAfter: termination.escalationDelay)
         }
         return .success(())
     }
@@ -786,24 +823,40 @@ public class LocalProcess {
     /// indefinitely; send `SIGKILL` via `shellPid` to force it, or release
     /// the instance, whose deinitializer escalates after `killEscalationDelay`.
     public func terminate() {
-        let reaper = session.withLock { state -> LocalProcessChildReaper? in
+        _ = requestTermination(escalating: false)
+    }
+
+    /// Sends SIGTERM once and schedules SIGKILL for the same child if needed.
+    /// The process owner's reaper prevents either signal from reaching a reused
+    /// PID. A concurrent launch honors the request, and there is no observation
+    /// to return until the child has been published.
+    @discardableResult
+    public func terminateWithEscalation() -> LocalProcessTermination? {
+        requestTermination(escalating: true)
+    }
+
+    private func requestTermination(escalating: Bool) -> LocalProcessTermination? {
+        let target = session.withLock { state -> (
+            reaper: LocalProcessChildReaper, request: LocalProcessTerminationRequest
+        )? in
+            let request: LocalProcessTerminationRequest =
+                escalating ? .escalating(state.killEscalationDelay) : .graceful
             switch state.phase {
             case .starting:
-                // The fork is in flight and there is no PID to signal yet.
-                // Remember the request; the launch path signals once the
-                // child is published.
-                state.terminateRequestedDuringStart = true
+                if escalating || state.terminationDuringStart == nil {
+                    state.terminationDuringStart = request
+                }
                 return nil
-            case .running:
+            case .running, .terminating:
                 state.phase = .terminating
-                return state.reaper
-            case .terminating:
-                return state.reaper
+                return state.reaper.map { ($0, request) }
             default:
                 return nil
             }
         }
-        reaper?.signal(SIGTERM)
+        guard let (reaper, request) = target else { return nil }
+        reaper.terminate(escalatingAfter: request.escalationDelay)
+        return LocalProcessTermination(reaper: reaper)
     }
     
     /**
