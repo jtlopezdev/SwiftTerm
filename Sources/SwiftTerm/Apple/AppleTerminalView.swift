@@ -5058,9 +5058,17 @@ extension TerminalView {
      */
     public func clearScrollback ()
     {
-        withTerminal { terminal in
+        let cleared = withTerminal { terminal -> Bool in
+            guard canScrollLocked() else { return false }
             terminal.clearScrollback()
+            let displayBuffer = terminal.displayBuffer
+            updateUserScrollingStateLocked(for: displayBuffer.yDisp, in: displayBuffer)
+            selection.selectNone()
+            search.invalidate()
+            return true
         }
+        guard cleared else { return }
+        setAccessibilityNotificationForNextFrame(true)
         updateScroller()
         terminalDelegate?.scrolled(source: self, position: scrollPosition)
         frameDriver.markDirty()
