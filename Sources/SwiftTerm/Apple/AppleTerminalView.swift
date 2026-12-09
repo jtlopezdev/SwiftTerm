@@ -1984,6 +1984,12 @@ extension TerminalView {
         renderOwner.bufferData(kind: kind, encoding: encoding)
     }
 
+    /// Copies the active buffer as plain UTF-8 text under the terminal lock.
+    /// Screen-edge wraps are joined and concealed cells are exported as spaces.
+    public func scrollbackExportData() -> Data {
+        withTerminal { $0.scrollbackExportDataLocked() }
+    }
+
     /// Observes copied OSC sequences as the view's terminal encounters them,
     /// without changing how the view handles them.
     ///

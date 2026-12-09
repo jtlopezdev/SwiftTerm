@@ -9788,6 +9788,25 @@ open class Terminal {
         }
         return result
     }
+
+    func scrollbackExportDataLocked() -> Data {
+        terminalLock.preconditionLocked()
+        let activeBuffer = buffer
+        var result = Data()
+        for row in 0..<activeBuffer.lines.count {
+            if row > 0 && !activeBuffer.lines[row].isScreenEdgeWrapped { result.append(10) }
+            let line = translateBufferLineToString(
+                buffer: activeBuffer, line: row, start: 0, end: -1, textProvider: exportCellText)
+            result.append(contentsOf: line.utf8)
+        }
+        if !result.isEmpty { result.append(10) }
+        return result
+    }
+
+    private func exportCellText(_ cell: CharData) -> String {
+        guard cell.attribute.style.contains(.invisible) else { return getText(for: cell) }
+        return cell.width == 2 ? "  " : " "
+    }
 #endif
     
     /// Returns the text between the specified range
@@ -10552,9 +10571,13 @@ open class Terminal {
         return lines
     }
     
-    func translateBufferLineToString (buffer: Buffer, line: Int, start: Int, end: Int) -> String
-    {
-        terminalReplacingNulls(buffer.translateBufferLineToString(lineIndex: line, trimRight: true, startCol: start, endCol: end, skipNullCellsFollowingWide: true, textProvider: { self.getText(for: $0) }))
+    func translateBufferLineToString(
+        buffer: Buffer, line: Int, start: Int, end: Int,
+        textProvider: ((CharData) -> String)? = nil
+    ) -> String {
+        terminalReplacingNulls(buffer.translateBufferLineToString(
+            lineIndex: line, trimRight: true, startCol: start, endCol: end,
+            skipNullCellsFollowingWide: true, textProvider: textProvider ?? getText(for:)))
     }
 
     // Stored properties added after the hot fields are declared last, so that
