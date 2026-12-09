@@ -97,6 +97,14 @@ struct SemanticMark: Equatable, Sendable {
     var group: UInt64 = 0
 }
 
+/// A completion follows the cells of its original prompt. A reflowed row can
+/// contain several prompts even though only one mark per kind survives there.
+struct SemanticCommandCompletion {
+    var column: Int
+    let group: UInt64
+    let exitStatus: UInt8
+}
+
 /// The per-buffer input lifetime state machine (R4). Authoritative
 /// transitions come from the pty stream; heuristics only ever move toward
 /// `submitted`, never toward `armed`.

@@ -112,6 +112,8 @@ public final class BufferLine: CustomDebugStringConvertible {
 #else
     @exclusivity(unchecked) private var semanticMarksValue: [SemanticMark] = []
 #endif
+    private(set) var semanticCommandCompletions: [SemanticCommandCompletion] = []
+
     /// Shell-authored OSC 133 marks on this line, at most one per kind.
     /// A line can carry both a left prompt and a right prompt mark.
     private(set) var semanticMarks: [SemanticMark] {
@@ -315,6 +317,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         bidiStateValue = other.bidiStateValue
         renderModeValue = other.renderModeValue
         semanticMarksValue = other.semanticMarksValue
+        semanticCommandCompletions = other.semanticCommandCompletions
         semanticHardContinuationGroupValue = other.semanticHardContinuationGroupValue
         // owningBuffer is NOT inherited: a clone is stamped with its real
         // owner when it is attached to a buffer (B.3). Inheriting it from a
@@ -701,6 +704,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         if !semanticMarksValue.isEmpty {
             semanticMarksValue.removeAll(keepingCapacity: true)
         }
+        semanticCommandCompletions.removeAll()
         semanticHardContinuationGroupValue = nil
         wrapValue = wrapCause
         bidiStateValue = bidiState
@@ -713,6 +717,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// Removes the semantic prompt metadata. Called only when the line
     /// itself is destroyed (recycled for reuse), never by cell mutations.
     func destroySemanticState() {
+        semanticCommandCompletions.removeAll()
         guard !semanticMarksValue.isEmpty || semanticHardContinuationGroupValue != nil else {
             return
         }
@@ -809,11 +814,27 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// whose cell was deleted lands on `pos`, one pushed past the margin
     /// stays on the margin.
     func marksShift(from pos: Int, by delta: Int, rightMargin: Int) {
-        guard delta != 0, !semanticMarks.isEmpty else { return }
+        guard delta != 0 else { return }
+        func shiftedCell(_ column: Int) -> Int? {
+            guard column >= pos, column <= rightMargin else { return column }
+            let destination = column + delta
+            guard destination >= pos, destination <= rightMargin else { return nil }
+            return destination
+        }
+        if !semanticCommandCompletions.isEmpty {
+            semanticCommandCompletions = semanticCommandCompletions.compactMap { completion in
+                guard let column = shiftedCell(completion.column) else { return nil }
+                var shifted = completion
+                shifted.column = column
+                return shifted
+            }
+        }
+        guard !semanticMarks.isEmpty else { return }
+        owningBuffer?.discardSemanticCompletion(on: self) { shiftedCell($0) == nil }
+        let clampedColumn = delta > 0 ? rightMargin : pos
         semanticMarks = semanticMarks.map { mark in
-            guard mark.column >= pos, mark.column <= rightMargin else { return mark }
             var result = mark
-            result.column = min(max(mark.column + delta, pos), rightMargin)
+            result.column = shiftedCell(mark.column) ?? clampedColumn
             return result
         }
     }
@@ -821,7 +842,13 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// Clamps every mark column into the line's content width, for shrinking
     /// resizes. A zero-width line can hold no marks.
     func marksClampTo(width: Int) {
+        // Reflow has already moved surviving cells. The remaining cells
+        // outside the new width are truncated, along with their completions.
+        if !semanticCommandCompletions.isEmpty {
+            semanticCommandCompletions.removeAll { $0.column >= width }
+        }
         guard !semanticMarks.isEmpty else { return }
+        owningBuffer?.discardSemanticCompletion(on: self) { $0 >= width }
         if width <= 0 {
             semanticMarks.removeAll(keepingCapacity: true)
             return
@@ -839,7 +866,24 @@ public final class BufferLine: CustomDebugStringConvertible {
     func setSemanticMark(kind: SemanticPromptKind, column: Int, group: UInt64) {
         semanticMarks.removeAll { $0.kind == kind }
         semanticMarks.append(SemanticMark(kind: kind, column: column, group: group))
+        if kind == .initial || kind == .secondary {
+            semanticCommandCompletions.removeAll { $0.column == column && $0.group != group }
+        }
         semanticMarks.sort { $0.column < $1.column }
+    }
+
+    func semanticOpeningMark(for group: UInt64) -> SemanticMark? {
+        semanticMarks.first { $0.kind == .initial && $0.group == group }
+            ?? semanticMarks.first { $0.kind == .secondary && $0.group == group }
+    }
+
+    func recordSemanticExitStatus(_ status: UInt8, group: UInt64) {
+        guard let origin = semanticOpeningMark(for: group),
+              !semanticCommandCompletions.contains(where: { $0.column == origin.column }) else { return }
+        // A cell holds one completion. A new prompt mark frees the cell if
+        // it starts a new command at the same position.
+        semanticCommandCompletions.append(
+            SemanticCommandCompletion(column: origin.column, group: group, exitStatus: status))
     }
 
     /// Replaces the cells in the start to end range with the specified fill data.
@@ -915,7 +959,14 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     func fill(with packed: PackedCell, atCol: Int, len: Int)
     {
-        storage.fill(with: packed, in: atCol..<(atCol + len))
+        let columns = atCol..<(atCol + len)
+        storage.fill(with: packed, in: columns)
+        // The margin-scroll paths blank the exposed row after moving cells.
+        // Any command prompt left in that rectangle has been discarded.
+        semanticCommandCompletions.removeAll { columns.contains($0.column) }
+        if !semanticMarks.isEmpty {
+            owningBuffer?.discardSemanticCommand(on: self, in: columns)
+        }
         noteWritten(from: atCol, upTo: atCol + len)
         bump()
     }
@@ -944,6 +995,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         }
         wrapCause = line.wrapCause
         semanticMarks = line.semanticMarks
+        semanticCommandCompletions = line.semanticCommandCompletions
         semanticHardContinuationGroup = line.semanticHardContinuationGroup
         bidiState = line.bidiState
         bump()
@@ -973,6 +1025,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         bidiState = line.bidiState
         renderMode = line.renderMode
         semanticMarks.removeAll(keepingCapacity: true)
+        semanticCommandCompletions.removeAll()
         semanticHardContinuationGroup = nil
         images = nil
         bump()
@@ -1046,6 +1099,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         // shuffle cell ranges between line objects through this call, and a
         // mark's row is wherever its cells went: this moves marks, it never
         // authors them. Marks outside the copied range stay where they are.
+        moveSemanticCommandCompletions(from: src, columns: srcCol..<(srcCol + len), to: dstCol)
         let moved = src.semanticMarks.filter { $0.column >= srcCol && $0.column < srcCol + len }
         // Snapshot the live origin before the marks move, so a same-kind
         // collision can be resolved by liveness rather than position. Skipped
@@ -1108,6 +1162,20 @@ public final class BufferLine: CustomDebugStringConvertible {
             }
         }
         bump()
+    }
+
+    private func moveSemanticCommandCompletions(from src: BufferLine,
+                                                columns: Range<Int>, to destination: Int) {
+        guard !src.semanticCommandCompletions.isEmpty || !semanticCommandCompletions.isEmpty else { return }
+        let moved = src.semanticCommandCompletions.filter { columns.contains($0.column) }
+        src.semanticCommandCompletions.removeAll { columns.contains($0.column) }
+        let replaced = destination..<(destination + columns.count)
+        semanticCommandCompletions.removeAll { replaced.contains($0.column) }
+        semanticCommandCompletions += moved.map { completion in
+            var result = completion
+            result.column += destination - columns.lowerBound
+            return result
+        }
     }
 
     /// Returns the contents of the line as a string in the specified range

@@ -472,23 +472,7 @@ final class TerminalRenderOwner: Sendable {
         guard let terminal = currentSession()?.terminal else { return nil }
         return terminal.terminalLock.withLock {
             guard !terminal.isCurrentBufferAlternate else { return nil }
-            let buffer = terminal.buffer
-            let start = buffer.yDisp
-            if searchingUpward {
-                guard start > 0 else { return nil }
-                for row in stride(from: start - 1, through: 0, by: -1) {
-                    if buffer.semanticRowOpensPrompt(row) {
-                        return row
-                    }
-                }
-            } else if start + 1 < buffer.lines.count {
-                for row in (start + 1)..<buffer.lines.count {
-                    if buffer.semanticRowOpensPrompt(row) {
-                        return row
-                    }
-                }
-            }
-            return nil
+            return terminal.buffer.semanticPromptRow(searchingUpward: searchingUpward)
         }
     }
 

@@ -390,6 +390,13 @@ public final class Buffer {
     // old group's stranded continuation rows.
     private var semanticGroupCounter: UInt64 = 0
     private(set) var activeSemanticGroupID: UInt64 = 0
+    private enum SemanticCommandPhase {
+        case awaitingStart(shellID: String?, sawInput: Bool)
+        case running(shellID: String?)
+        case discardedOpeningCell
+        case finished
+    }
+    private var semanticCommandPhase = SemanticCommandPhase.awaitingStart(shellID: nil, sawInput: false)
 
     var semanticPromptStartRow: Int? {
         guard let startLine = semanticPromptStartLine else { return nil }
@@ -446,13 +453,13 @@ public final class Buffer {
     // origin resolves to nil and clicks are refused rather than routed against
     // a dead prompt.
     private func rowHasGroupOpeningMark(_ row: Int) -> Bool {
-        lines[row].semanticMarks.contains {
-            ($0.kind == .initial || $0.kind == .secondary) && $0.group == activeSemanticGroupID
-        }
+        lineCarriesOriginMark(lines[row])
     }
 
     private func lineCarriesOriginMark(_ line: BufferLine) -> Bool {
-        line.semanticMarks.contains { $0.kind == .initial || $0.kind == .secondary }
+        line.semanticMarks.contains {
+            $0.group == activeSemanticGroupID && ($0.kind == .initial || $0.kind == .secondary)
+        }
     }
 
     /// Scans for a line, radiating outward from `near`: scrolls move the
@@ -491,6 +498,64 @@ public final class Buffer {
         activeSemanticGroupID = semanticGroupCounter
         semanticPromptStartLine = lines[row]
         semanticPromptStartRowCache = row
+        semanticCommandPhase = .awaitingStart(shellID: nil, sawInput: false)
+    }
+
+    func noteSemanticCommandPrompt(shellID: String?) {
+        if case .discardedOpeningCell = semanticCommandPhase {
+            semanticCommandPhase = .awaitingStart(shellID: shellID, sawInput: false)
+            return
+        }
+        noteSemanticCommandShellID(shellID, sawInput: false)
+    }
+
+    func noteSemanticCommandShellID(_ shellID: String?, sawInput: Bool) {
+        guard semanticPromptStartLine != nil,
+              case let .awaitingStart(knownShellID, sawEarlierInput) = semanticCommandPhase,
+              Self.semanticShellsAgree(knownShellID, shellID) else { return }
+        semanticCommandPhase = .awaitingStart(shellID: knownShellID ?? shellID,
+                                              sawInput: sawEarlierInput || sawInput)
+    }
+
+    func beginSemanticCommand(shellID: String?) {
+        guard case let .awaitingStart(promptShellID, _) = semanticCommandPhase,
+              semanticPromptStartLine != nil,
+              Self.semanticShellsAgree(promptShellID, shellID) else { return }
+        semanticCommandPhase = .running(shellID: shellID ?? promptShellID)
+    }
+
+    func finishSemanticCommand(exitStatus: UInt8?, shellID: String?) {
+        switch semanticCommandPhase {
+        case let .awaitingStart(inputShellID, true) where shellID == nil || shellID == inputShellID:
+            // D after an input marker cancels the pending input.
+            semanticCommandPhase = .finished
+        case let .running(startShellID) where shellID == nil || shellID == startShellID:
+            semanticCommandPhase = .finished
+            guard let exitStatus, let row = semanticPromptStartRow else { return }
+            lines[row].recordSemanticExitStatus(exitStatus, group: activeSemanticGroupID)
+        default:
+            break
+        }
+    }
+
+    func discardSemanticCommand(on line: BufferLine, in columns: Range<Int>) {
+        guard let origin = rawSemanticOrigin(), origin.line === line,
+              columns.contains(origin.column) else { return }
+        clearSemanticPromptGroup()
+    }
+
+    /// Ends history tracking for a discarded opening cell. The terminal may
+    /// still use its clamped mark for click routing within the same group. A
+    /// primary redraw can establish a new opening cell without reallocating it.
+    func discardSemanticCompletion(on line: BufferLine, ifOpeningColumnMatches matches: (Int) -> Bool) {
+        guard let origin = rawSemanticOrigin(), origin.line === line,
+              matches(origin.column) else { return }
+        if case .finished = semanticCommandPhase { return }
+        semanticCommandPhase = .discardedOpeningCell
+    }
+
+    private static func semanticShellsAgree(_ first: String?, _ second: String?) -> Bool {
+        first == nil || second == nil || first == second
     }
 
     /// R2 reuse rule for `A`/`P;k=i`: reuse the active group only when the
@@ -512,6 +577,7 @@ public final class Buffer {
 
     func clearSemanticPromptGroup() {
         semanticPromptStartLine = nil
+        semanticCommandPhase = .awaitingStart(shellID: nil, sawInput: false)
     }
 
     /// The live origin as (line, kind, column), read directly from the
@@ -519,13 +585,8 @@ public final class Buffer {
     /// mid-scroll, so it must not scan or mutate.
     func rawSemanticOrigin() -> (line: BufferLine, kind: SemanticPromptKind, column: Int)? {
         guard let line = semanticPromptStartLine else { return nil }
-        if let mark = line.semanticMarks.first(where: { $0.kind == .initial }) {
-            return (line, .initial, mark.column)
-        }
-        if let mark = line.semanticMarks.first(where: { $0.kind == .secondary }) {
-            return (line, .secondary, mark.column)
-        }
-        return nil
+        guard let mark = line.semanticOpeningMark(for: activeSemanticGroupID) else { return nil }
+        return (line, mark.kind, mark.column)
     }
 
     /// Follows the origin's cells to the line they were copied onto. The row
@@ -658,6 +719,33 @@ public final class Buffer {
         testingSemanticPromptRowVisits &+= 1
 #endif
         return row >= 0 && row < lines.count && originMarkGroup(at: row, activeOrigin: semanticPromptStartRow) != nil
+    }
+
+    /// Finds the closest prompt in the given direction from the viewport.
+    /// The caller holds the terminal lock.
+    func semanticPromptRow(searchingUpward: Bool) -> Int? {
+        if searchingUpward {
+            return stride(from: yDisp - 1, through: 0, by: -1).first(where: semanticRowOpensPrompt)
+        }
+        guard yDisp + 1 < lines.count else { return nil }
+        return ((yDisp + 1)..<lines.count).first(where: semanticRowOpensPrompt)
+    }
+
+    /// Resolve the newest retained command whose recorded status matches.
+    /// The caller holds the terminal lock.
+    func lastSemanticCommandRow(matching matches: (UInt8) -> Bool) -> Int? {
+        // Shells may reposition the cursor. Group IDs preserve command order
+        // when physical row order disagrees.
+        var newestGroup: UInt64 = 0
+        var newestRow: Int?
+        for row in (0..<lines.count).reversed() {
+            for completion in lines[row].semanticCommandCompletions
+            where completion.group > newestGroup && matches(completion.exitStatus) {
+                newestGroup = completion.group
+                newestRow = row
+            }
+        }
+        return newestRow
     }
 
     /// The rows that hold the output of one OSC 133 command.
@@ -995,7 +1083,7 @@ public final class Buffer {
         semanticInput = .idle
         semanticClickMode = .none
         semanticUsesSpecialCursorKeys = false
-        semanticPromptStartLine = nil
+        clearSemanticPromptGroup()
         semanticGroupCounter = 0
         activeSemanticGroupID = 0
 

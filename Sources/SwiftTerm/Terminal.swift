@@ -3588,6 +3588,7 @@ open class Terminal {
 
     private struct SemanticPromptOptions: Sendable {
         var kind = SemanticPromptKind.initial
+        var shellID: String?
         var clickEvents: SemanticPromptClickMode?
         var cursorKeys: SemanticPromptClickMode?
         var specialKeys = false
@@ -3607,6 +3608,8 @@ open class Terminal {
             guard let separator = option.firstIndex(of: "=") else { continue }
             let value = option[option.index(after: separator)...]
             switch option[..<separator] {
+            case "aid":
+                if !value.isEmpty { result.shellID = String(value) }
             case "k":
                 switch value {
                 case "i": result.kind = .initial
@@ -3711,6 +3714,7 @@ open class Terminal {
             // allocation) reconfigures the click options; a secondary join
             // (`A;k=s`) carries none and must not wipe the group's config.
             if kind == .initial || allocates {
+                buffer.noteSemanticCommandPrompt(shellID: options.shellID)
                 buffer.semanticClickMode = options.clickMode
                 buffer.semanticUsesSpecialCursorKeys = options.specialKeys
             }
@@ -3726,6 +3730,7 @@ open class Terminal {
                 if !buffer.canReuseSemanticGroup(atRow: buffer.yBase + buffer.y) {
                     buffer.beginSemanticPromptGroup(originRow: buffer.yBase + buffer.y)
                 }
+                buffer.noteSemanticCommandPrompt(shellID: options.shellID)
                 // F.2c: options on both the allocate and reuse paths.
                 buffer.semanticClickMode = options.clickMode
                 buffer.semanticUsesSpecialCursorKeys = options.specialKeys
@@ -3733,9 +3738,19 @@ open class Terminal {
             markCurrentSemanticPrompt(kind: kind)
             buffer.semanticContent = .prompt(kind)
         case "B", "I":
+            buffer.noteSemanticCommandShellID(options.shellID, sawInput: true)
             buffer.semanticContent = .input
             buffer.semanticInput = .armed
         case "C", "D":
+            if action == "C" {
+                buffer.beginSemanticCommand(shellID: options.shellID)
+            } else {
+                let status = fields.dropFirst().first.flatMap { field -> UInt8? in
+                    guard field.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+                    return UInt8(field)
+                }
+                buffer.finishSemanticCommand(exitStatus: status, shellID: options.shellID)
+            }
             buffer.semanticContent = .output
             buffer.semanticInput = .submitted
             clearEchoedEnterContinuationBeforeOutput()

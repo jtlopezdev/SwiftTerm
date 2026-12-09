@@ -4847,10 +4847,35 @@ extension TerminalView {
     
     public func scrollTo (row: Int, notifyAccessibility: Bool = true)
     {
+        scrollTo(notifyAccessibility: notifyAccessibility) { _ in row }
+    }
+
+    /// Scrolls to the closest primary prompt above or below the viewport.
+    /// Resolves the row and updates the viewport under the same terminal lock
+    /// so incoming output cannot move or evict the prompt between them.
+    public func scrollToSemanticPrompt(searchingUpward: Bool) {
+        scrollTo(notifyAccessibility: true) { terminal in
+            guard !terminal.isDisplayBufferAlternate else { return nil }
+            return terminal.displayBuffer.semanticPromptRow(searchingUpward: searchingUpward)
+        }
+    }
+
+    /// Scrolls to the newest retained OSC 133 command with a matching exit
+    /// status. The predicate runs synchronously under the terminal lock and
+    /// must not call back into the terminal. With no match, the view stays put.
+    public func scrollToLastSemanticCommand(matching matches: @Sendable (UInt8) -> Bool) {
+        scrollTo(notifyAccessibility: true) { terminal in
+            guard !terminal.isDisplayBufferAlternate else { return nil }
+            return terminal.displayBuffer.lastSemanticCommandRow(matching: matches)
+        }
+    }
+
+    private func scrollTo(notifyAccessibility: Bool, resolveRow: (Terminal) -> Int?) {
+        let didScroll = withTerminal { terminal -> Bool? in
+            guard let row = resolveRow(terminal) else { return nil }
 #if os(iOS) || os(visionOS)
-        resetManualScrollOffsetWithinRow()
+            resetManualScrollOffsetWithinRow()
 #endif
-        let didScroll = withTerminal { terminal in
             let displayBuffer = terminal.displayBuffer
             let maxScrollback = max(0, displayBuffer.lines.count - displayBuffer.rows)
             let targetRow = max(0, min(row, maxScrollback))
@@ -4864,6 +4889,7 @@ extension TerminalView {
             terminal.refresh (startRow: 0, endRow: terminal.rows)
             return true
         }
+        guard let didScroll else { return }
         if didScroll {
             setAccessibilityNotificationForNextFrame(notifyAccessibility)
             frameDriver.markDirty()
