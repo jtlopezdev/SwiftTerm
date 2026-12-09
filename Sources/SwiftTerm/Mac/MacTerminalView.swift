@@ -1345,8 +1345,9 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// An owner must call this method when it permanently releases the view.
     /// A temporary `window == nil` transition is not permanent teardown.
     ///
-    /// Returns `false` when committed GPU work is still active. In that case,
-    /// the complete Metal graph stays attached and the owner must retry.
+    /// Checks committed GPU work without waiting for it on the main actor.
+    /// If it is still active, returns `false` and keeps the Metal graph attached
+    /// until the owner retries.
     @MainActor
     @discardableResult
     public func updateUiClosed() -> Bool {
@@ -1356,7 +1357,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 #if canImport(MetalKit)
         stopRenderLoop()
         if useMetalRenderer {
-            guard renderOwner.removeMetalRenderer() else { return false }
+            guard renderOwner.removeMetalRenderer(timeout: 0) else { return false }
             detachMetalRendererUI()
             useMetalRenderer = false
         }

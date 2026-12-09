@@ -1022,11 +1022,11 @@ final class TerminalRenderOwner: Sendable {
     }
 
     @MainActor
-    func removeMetalRenderer () -> Bool {
+    func removeMetalRenderer (timeout: TimeInterval = 5) -> Bool {
         precondition(currentSession()?.terminal.terminalLock.isLockedByCurrentThread != true,
                      "Metal teardown cannot wait while the terminal lock is held")
         return withRenderState { state in
-            guard state.renderer?.waitForIdle() != false else { return false }
+            guard state.renderer?.waitForIdle(timeout: timeout) != false else { return false }
             state.renderer = nil
             state.needsExternalDraw = false
             return true
