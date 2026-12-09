@@ -4815,6 +4815,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     /// the host menu handle its shortcuts first.
     public var shouldSendCommandKeyToTerminal: ((NSEvent) -> Bool)?
 
+    /// Hosts that supply their own fallback for unreported relative files can
+    /// prevent the default opener from resolving them in the app directory.
+    public var requiresReportedDirectoryForRelativeFileLinks = false
+
     /// Decides what each key sends; persistent and remote views use the
     /// same router (``TerminalKeyboardRouter``).
     private lazy var keyboardRouter = TerminalKeyboardRouter(host: self)

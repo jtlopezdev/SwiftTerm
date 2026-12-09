@@ -113,7 +113,43 @@ enum TerminalLinkOpening {
     }
 }
 
+/// A detected relative path for which the shell has supplied no directory.
+public enum TerminalRelativeFileCandidate: Equatable {
+    case unavailable
+    case file(url: URL, displayPath: String)
+}
+
 extension TerminalView {
+    /// Resolve a detected relative path with no directory report against a
+    /// host-supplied directory. Nil leaves usable reports and non-relative
+    /// links on the default route. An unusable report supplies no fallback.
+    public func unreportedRelativeFileCandidate(
+        for request: TerminalLinkRequest, directory: () -> String?
+    ) -> TerminalRelativeFileCandidate? {
+        let link = request.link
+        guard Self.isDetectedRelativeFile(link, isExplicit: request.isExplicit) else { return nil }
+        if let report = withTerminal({ $0.hostCurrentDirectory }), !report.isEmpty {
+            return Self.isUsableDirectoryReport(report) ? nil : .unavailable
+        }
+        guard let directory = directory(), directory.hasPrefix("/") else { return .unavailable }
+        let target = Self.defaultLinkTarget(link, isExplicit: false, pathBase: .directory(directory))
+        guard case let .allow(url) = target.decision, url.isFileURL else { return .unavailable }
+        return .file(url: url, displayPath: UntrustedTerminalLink.escapedDisplayText(url.path))
+    }
+
+    private static func isDetectedRelativeFile(_ link: String, isExplicit: Bool) -> Bool {
+        !isExplicit && !link.isEmpty && !link.hasPrefix("/") && !link.hasPrefix("~")
+            && !hasURLScheme(link) && !UntrustedTerminalLink.containsUnsafeCharacters(link)
+    }
+
+    private static func isUsableDirectoryReport(_ report: String) -> Bool {
+        if report.hasPrefix("/") { return true }
+        // Also accept the URI used by existing kitty-compatible shell hooks.
+        guard let url = URL(string: report), let scheme = url.scheme?.lowercased(),
+              scheme == "file" || scheme == "kitty-shell-cwd" else { return false }
+        return url.path.hasPrefix("/")
+    }
+
     /// Explicit OSC 8 targets must have a scheme. Detected paths can become file URLs.
     nonisolated static func defaultLinkTarget(
         _ link: String,
@@ -166,7 +202,11 @@ extension TerminalView {
             return
         }
         guard allowsLink(isExplicit: isExplicit) else { return }
-        var pathBase = Self.linkPathBase(hostCurrentDirectory: withTerminal { $0.hostCurrentDirectory })
+        let report = withTerminal { $0.hostCurrentDirectory }
+        if requiresReportedDirectoryForRelativeFileLinks, Self.isDetectedRelativeFile(link, isExplicit: isExplicit) {
+            guard resolvesLinksAgainstShellDirectory, let report, Self.isUsableDirectoryReport(report) else { return }
+        }
+        var pathBase = Self.linkPathBase(hostCurrentDirectory: report)
         // Only the host can tell that the session is local. A remote host in
         // OSC 7 still blocks local paths.
         if !resolvesLinksAgainstShellDirectory, pathBase != .remote {
@@ -244,6 +284,18 @@ extension TerminalLinkRequest {
     public func openDefault(_ link: String? = nil) {
         let policy = effectivePolicy
         policy.check(link ?? self.link, policy.open)
+    }
+
+    /// Recheck a confirmed file with the default policy. Open it only when
+    /// the checked URL still matches the file the host showed for approval.
+    @MainActor
+    public func openConfirmedFile(_ url: URL) {
+        guard url.isFileURL else { return }
+        let policy = effectivePolicy
+        policy.check(url.absoluteString) { checked in
+            guard checked == url else { return }
+            policy.open(checked)
+        }
     }
 }
 #endif

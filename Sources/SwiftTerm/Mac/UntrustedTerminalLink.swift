@@ -122,9 +122,13 @@ struct UntrustedTerminalLink: Equatable {
         }
 
         // Escape after path conversion, which can decode unsafe characters.
+        return Self.escapedDisplayText(normalized)
+    }
+
+    static func escapedDisplayText(_ text: String) -> String {
         var result = String()
-        result.reserveCapacity(normalized.count)
-        for scalar in normalized.unicodeScalars {
+        result.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
             if Self.isUnsafeCharacter(scalar) {
                 result += "\\u{\(String(scalar.value, radix: 16, uppercase: true))}"
             } else {
