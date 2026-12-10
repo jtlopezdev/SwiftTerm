@@ -711,6 +711,7 @@ final class TerminalIOPipelineTests {
         var now = streamStart
         coalescer.beginBatch(at: now, afterIdle: .max)
         while now - streamStart < duration {
+            coalescer.published(bridged: false)
             now += 10_000
             coalescer.beginBatch(at: now, afterIdle: 2_000)
         }
@@ -728,6 +729,30 @@ final class TerminalIOPipelineTests {
         coalescer.beginBatch(at: now, afterIdle: 50_000_000)
         let heldAfterIdle = coalescer.shouldNap(total: 5, now: now + 5_000)
         #expect(!heldAfterIdle)
+    }
+
+    @Test(arguments: [false, true])
+    func emptyBatchesDoNotWarmTheFirstReadAfterIdle(previouslyStreaming: Bool) {
+        var coalescer = previouslyStreaming
+            ? Self.streaming(for: 10_000_000).coalescer
+            : TerminalIOCoalescer()
+        let emptyBatch = Self.streamStart + 60_000_000
+        coalescer.beginBatch(at: emptyBatch, afterIdle: .max)
+        let heldEmpty = coalescer.shouldNap(total: 0, now: emptyBatch + 5_000)
+        #expect(!heldEmpty)
+
+        let shortWait = TerminalIOCoalescer.warmupNs + 100_000
+        #expect(shortWait < TerminalIOCoalescer.idleGapNs)
+        let firstInput = emptyBatch + shortWait
+        coalescer.beginBatch(at: firstInput, afterIdle: shortWait)
+        let heldFirst = coalescer.shouldNap(total: 5, now: firstInput + 5_000)
+        #expect(!heldFirst)
+
+        coalescer.published(bridged: false)
+        let warm = firstInput + TerminalIOCoalescer.warmupNs
+        coalescer.beginBatch(at: warm, afterIdle: TerminalIOCoalescer.warmupNs)
+        let heldWarm = coalescer.shouldNap(total: 5, now: warm + 5_000)
+        #expect(heldWarm)
     }
 
     /// An echo, or any burst shorter than the warm-up, goes out as before.
@@ -882,8 +907,12 @@ final class TerminalIOPipelineTests {
         now += 40_000
         _ = Self.nappedBatch(&coalescer, at: now, yield: full)
 
-        now += 2_000_000
+        now += TerminalIOCoalescer.idleGapNs
         coalescer.beginBatch(at: now, afterIdle: TerminalIOCoalescer.idleGapNs)
+        let heldCold = coalescer.shouldNap(total: 100, now: now + 5_000)
+        #expect(!heldCold)
+        coalescer.published(bridged: false)
+
         now += TerminalIOCoalescer.warmupNs
         coalescer.beginBatch(at: now, afterIdle: 2_000)
         let held = coalescer.shouldNap(total: 100, now: now + 5_000)
