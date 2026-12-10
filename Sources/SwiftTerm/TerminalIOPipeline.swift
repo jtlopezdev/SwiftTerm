@@ -210,11 +210,10 @@ struct TerminalIOCoalescer {
     /// loses two naps in ten milliseconds.
     static let backoffNs: UInt64 = 10_000_000
 
-    private var streamStartNs: UInt64 = 0
     private var batchStartNs: UInt64 = 0
     private var bytesBeforeNap = 0
     private var saturatingNaps = 0
-    private var napAllowedNs: UInt64 = 0
+    private var earliestNapNs: UInt64?
     private var previousBatchBridged = false
     /// Naps taken so far.
     private(set) var naps = 0
@@ -230,9 +229,8 @@ struct TerminalIOCoalescer {
     /// input since the last one.
     mutating func beginBatch(at now: UInt64, afterIdle idleNs: UInt64) {
         if idleNs >= Self.idleGapNs {
-            streamStartNs = now
+            earliestNapNs = nil
             saturatingNaps = 0
-            napAllowedNs = 0
         }
         batchStartNs = now
         bytesBeforeNap = 0
@@ -246,9 +244,9 @@ struct TerminalIOCoalescer {
             saturatingNaps = 0
         }
         // Nothing new since the last nap means the stream paused: deliver.
-        guard total > bytesBeforeNap, !previousBatchBridged, now >= napAllowedNs,
-              now &- batchStartNs < Self.holdNs,
-              now &- streamStartNs >= Self.warmupNs else { return false }
+        guard total > bytesBeforeNap, !previousBatchBridged,
+              let earliestNapNs, now >= earliestNapNs,
+              now &- batchStartNs < Self.holdNs else { return false }
         bytesBeforeNap = total
         naps += 1
         return true
@@ -257,6 +255,8 @@ struct TerminalIOCoalescer {
     /// Records how the batch just published ended: `bridged` when it reached
     /// the bridge threshold without napping, as a large write's reads do.
     mutating func published(bridged: Bool) {
+        // An empty batch can precede the first read. Warm up from actual input.
+        if earliestNapNs == nil { earliestNapNs = batchStartNs &+ Self.warmupNs }
         previousBatchBridged = bridged
     }
 
@@ -270,7 +270,7 @@ struct TerminalIOCoalescer {
         saturatingNaps += 1
         if saturatingNaps >= 2 {
             saturatingNaps = 0
-            napAllowedNs = now &+ Self.backoffNs
+            earliestNapNs = now &+ Self.backoffNs
         }
     }
 }
