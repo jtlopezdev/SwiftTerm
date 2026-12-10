@@ -120,9 +120,9 @@ struct TerminalMouseEventTests {
 
     private final class InputRecordingTerminal: Terminal {
         var registrations = 0
-        override func registerUserInput(_ data: ArraySlice<UInt8>) {
+        override func registerUserInput(_ data: ArraySlice<UInt8>, reportsUserInput: Bool) {
             registrations += 1
-            super.registerUserInput(data)
+            super.registerUserInput(data, reportsUserInput: reportsUserInput)
         }
     }
 

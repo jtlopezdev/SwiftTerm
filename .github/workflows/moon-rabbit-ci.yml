@@ -1,0 +1,42 @@
+name: Moon Rabbit integration
+
+on:
+  pull_request:
+    branches: [moon-rabbit]
+  push:
+    branches: [moon-rabbit]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moon-rabbit-integration-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  SWIFTTERM_EXPENSIVE_ASSERTS: "1"
+
+jobs:
+  package-tests:
+    name: SwiftPM and known-good escapes
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version
+      - run: make clone-esctest
+      - run: swift test --no-parallel
+
+  thread-sanitizer:
+    name: Thread sanitizer
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version
+      - run: swift test --no-parallel --sanitize=thread --filter 'TerminalLocking|SynchronizedOutput|TerminalIOPipeline'

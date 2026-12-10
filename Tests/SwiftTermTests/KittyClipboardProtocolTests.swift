@@ -1519,12 +1519,12 @@ struct KittyClipboardProtocolTests {
         var terminal: Terminal? = Terminal(
             delegate: delegate,
             options: TerminalOptions(kittyClipboardPolicy: .all))
-        weak var releasedTerminal = terminal
+        let terminalWasReleased = { [weak terminal] in terminal == nil }
         feed(terminal!, readRequest(password: "secret", name: "app", mimes: "text/plain"))
         #expect(waitUntil { delegate.state.withLock { $0.permissionCount == 1 } })
         delegate.clearSent()
         terminal = nil
-        #expect(releasedTerminal == nil)
+        #expect(terminalWasReleased())
         delegate.completeDeferredPermission(.allow(rememberPassword: true))
         Thread.sleep(forTimeInterval: 0.05)
         #expect(delegate.output().isEmpty)

@@ -379,10 +379,13 @@ struct TerminalRenderViewTests {
         }
         #expect(different == 0, "\(different) pixels differ")
         // Not everything is background: the text was drawn.
-        let lit = stride(from: 0, to: remotePixels.count, by: 4).filter {
-            Int(remotePixels[$0]) + Int(remotePixels[$0 + 1]) + Int(remotePixels[$0 + 2]) > 120
-        }.count
-        #expect(lit > 0)
+        let hasVisibleText = stride(from: 0, to: remotePixels.count, by: 4).contains { index in
+            let red = Int(remotePixels[index])
+            let green = Int(remotePixels[index + 1])
+            let blue = Int(remotePixels[index + 2])
+            return red + green + blue > 120
+        }
+        #expect(hasVisibleText)
     }
 
     @Test(.enabled(if: MetalTerminalRenderer.shaderLibraryIsAvailable))
