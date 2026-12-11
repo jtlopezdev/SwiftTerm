@@ -49,6 +49,8 @@ enum TerminalEvent: Int, CaseIterable, Sendable {
     /// The view refreshes the current directory from the terminal on delivery.
     case hostCurrentDirectoryChanged = 4
 #endif
+    /// The active screen's native pointer shape changed.
+    case mousePointerShapeChanged = 6
 
     fileprivate var mask: UInt32 { 1 << UInt32(rawValue) }
 }

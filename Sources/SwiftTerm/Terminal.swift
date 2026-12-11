@@ -140,6 +140,15 @@ public protocol TerminalDelegate: AnyObject {
      * The default implementation ignores the mouse change
      */
     func mouseModeChanged (source: Terminal)
+
+    /// Whether the host can show `shape`. The default is false.
+    /// Called on the terminal's processing thread with `terminalLock` held.
+    /// It must not touch UI state.
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool
+
+    /// The active screen's native pointer shape changed. The default does nothing.
+    /// Copy `mousePointerShape` here and apply UI changes on the host's UI thread.
+    func mousePointerShapeChanged(source: Terminal)
     
     /**
      * This method is invoked when a request to change the cursor style has been issued
@@ -148,11 +157,12 @@ public protocol TerminalDelegate: AnyObject {
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)
     
     /**
-     * This method is invoked when the client application has issued a command to report
-     * its current working directory (this is done with the OSC 7 command).   The value can be
-     * read by accessing the `hostCurrentDirectory` property.
+     * Invoked when the client application reports its working directory with OSC 7.
+     * A full terminal reset (RIS) that clears the directory also invokes this method.
+     * Read the current value from `source.hostCurrentDirectory`, which is nil after
+     * the reset.
      *
-     * The default implementaiton does nothing.
+     * The default implementation does nothing.
      */
     func hostCurrentDirectoryUpdated (source: Terminal)
     
@@ -290,6 +300,19 @@ public protocol TerminalDelegate: AnyObject {
         request: KittyClipboardPermissionRequest,
         completion: @escaping @Sendable (KittyClipboardPermissionResult) -> Void
     ) -> Bool
+
+    /// Invoked when the background Kitty Graphics Protocol animation timer
+    /// advances an animation to a new frame.
+    ///
+    /// Called after `terminalLock` is released (on a background timer queue on
+    /// non-WASI hosts), so implementations must not mutate UI state directly;
+    /// schedule a redraw on the UI/render loop instead. Direct callers of
+    /// `kittyGraphicsAdvanceAnimations(monotonicNanoseconds:)` do not trigger
+    /// this callback and should observe damage via `getUpdateRange()` or
+    /// `kittyGraphicsRenderSnapshot()`.
+    ///
+    /// The default implementation does nothing.
+    func kittyGraphicsAnimationFrameChanged(source: Terminal)
 #endif
     
     /**
@@ -601,7 +624,10 @@ open class Terminal {
     }
 
     // The current buffers
-    private let cellArena: CellArena
+    private var cellArena: CellArena
+    // When the live buffers still pin the table, avoid rescanning them on
+    // every input batch. Explicit history removal can lift the delay early.
+    private(set) var styleReclamationRetryBytes = 0
     var normalBuffer, altBuffer: Buffer
     /**
      * Returns the active buffer (either the normal buffer or the alternative buffer)
@@ -908,10 +934,15 @@ open class Terminal {
     private func setCurrentAttribute(_ attribute: Attribute) {
         guard attribute != curAttr else { return }
 
-        let styleID = cellArena.intern(attribute: attribute)
+        var arenaChanged = false
+        var styleID = cellArena.intern(attribute: attribute)
+        if styleID == nil && styleReclamationRetryBytes == 0 {
+            arenaChanged = reclaimStyles(for: attribute)
+            styleID = cellArena.intern(attribute: attribute)
+        }
         let effectiveAttribute = styleID == nil ? CharData.defaultAttr : attribute
         let effectiveStyleID = styleID ?? 0
-        let backgroundChanged = effectiveAttribute.bg != curAttr.bg
+        let backgroundChanged = effectiveAttribute.bg != curAttr.bg || arenaChanged
         curAttr = effectiveAttribute
         curStyleID = effectiveStyleID
 
@@ -933,6 +964,39 @@ open class Terminal {
         currentEraseAttribute = eraseAttribute
         currentEraseBlankCell = eraseBlank
         currentEraseSpaceCell = eraseSpace
+    }
+
+    /// Styles that left the screen and scrollback must not consume their
+    /// 16-bit identifiers for the rest of the terminal's lifetime. Re-home
+    /// retained cells in a fresh arena, leaving old snapshot arenas immutable.
+    private func reclaimStyles(for attribute: Attribute) -> Bool {
+        var referenced: Set<UInt16> = [0]
+        normalBuffer.collectStyleIdentifiers(into: &referenced)
+        altBuffer.collectStyleIdentifiers(into: &referenced)
+        // Leave enough space between remaps to amortize copying both buffers.
+        // The default style occupies a permanent slot. The second condition
+        // applies only to very small capacities: it reserves the requested
+        // style and its erase background.
+        let capacity = cellArena.attributeLimit
+        let liveStyles = referenced.count - 1
+        guard liveStyles <= capacity * 3 / 4, liveStyles + 2 <= capacity else {
+            let normalCells = saturatingProduct(normalBuffer.lines.count, normalBuffer.cols)
+            let alternateCells = saturatingProduct(altBuffer.lines.count, altBuffer.cols)
+            styleReclamationRetryBytes = min(1_048_576, max(65_536, normalCells, alternateCells))
+            return false
+        }
+
+        let arena = CellArena(styleCapacity: cellArena.attributeLimit,
+                              graphemeCapacity: cellArena.graphemeLimit)
+        _ = arena.intern(attribute: attribute)
+        _ = arena.intern(attribute: Attribute(fg: CharData.defaultAttr.fg,
+                                             bg: attribute.bg,
+                                             style: CharData.defaultAttr.style))
+        normalBuffer.adoptArena(arena)
+        altBuffer.adoptArena(arena)
+        cellArena = arena
+        refresh(startRow: 0, endRow: rows - 1)
+        return true
     }
     // The requested conformance from DECSCL command
     enum TerminalConformance: Sendable {
@@ -1120,9 +1184,15 @@ open class Terminal {
     
     public private(set) var mouseMode: MouseMode = .off {
         didSet {
-            tdel?.mouseModeChanged (source: self)
+            if !mouseModeChangesDeferred {
+                tdel?.mouseModeChanged (source: self)
+            }
         }
     }
+
+    /// Set while ``setup(isReset:)`` clears the mouse mode and the Shift
+    /// capture, so the delegate hears about both once, after the reset.
+    private var mouseModeChangesDeferred = false
 
     /// The latest pressure data from the pointer device. Callers must hold
     /// ``terminalLock`` when they read or change this state.
@@ -1155,7 +1225,7 @@ open class Terminal {
     /// A change notifies ``TerminalDelegate/mouseModeChanged(source:)``.
     public private(set) var mouseShiftCapture: Bool = false {
         didSet {
-            if mouseShiftCapture != oldValue {
+            if mouseShiftCapture != oldValue && !mouseModeChangesDeferred {
                 tdel?.mouseModeChanged (source: self)
             }
         }
@@ -1351,6 +1421,7 @@ open class Terminal {
         if buffer === normalBuffer {
             return
         }
+        let previousPointerShape = mousePointerShape
         semanticNoteAlternateScreenSwitch()
 
         // A full-screen program can sit over thousands of normal-buffer scrollback lines. While
@@ -1370,15 +1441,21 @@ open class Terminal {
         if clearAlt {
             clearKittyImages(in: altBuffer, isAlternateBuffer: true)
             altBuffer.clear ()
+            altBuffer.mousePointerShapes.removeAll()
         }
         _buffer = normalBuffer
         kittyGraphicsState.activeIsAlternate = false
         kittyGraphicsDidActivateScreen()
+        if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
     
-    private func activateAltBuffer(fillAttr: Attribute?) {
+    private func activateAltBuffer(fillAttr: Attribute?, clearAltPointerShapes: Bool = false) {
         if buffer === altBuffer {
             return
+        }
+        let previousPointerShape = mousePointerShape
+        if clearAltPointerShapes {
+            altBuffer.mousePointerShapes.removeAll()
         }
         semanticNoteAlternateScreenSwitch()
         altBuffer.x = normalBuffer.x
@@ -1394,6 +1471,7 @@ open class Terminal {
         kittyGraphicsState.activeIsAlternate = true
         clearKittyImages(in: altBuffer, isAlternateBuffer: true)
         kittyGraphicsDidActivateScreen()
+        if mousePointerShape != previousPointerShape { tdel?.mousePointerShapeChanged(source: self) }
     }
 
     private func resizeNormalBufferToCurrentGridIfNeeded() {
@@ -1424,6 +1502,7 @@ open class Terminal {
     }
     public func setup (isReset: Bool = false)
     {
+        styleReclamationRetryBytes = 0
         // Sadly a duplicate of much of what lives in init() due to Swift not allowing me to
         // call this
         _cols = max (options.cols, MINIMUM_COLS)
@@ -1431,6 +1510,7 @@ open class Terminal {
         
         if isReset {
             clearProgramStatus()
+            resetMousePointerShapes()
             resetNormalBuffer()
             activateNormalBuffer(clearAlt: false)
             // A full reset also clears the alternate screen, even when it is not
@@ -1485,8 +1565,11 @@ open class Terminal {
         gLevel = 0
         setCurrentAttribute(CharData.defaultAttr)
         
+        mouseModeChangesDeferred = true
         mouseMode = .off
         mouseShiftCapture = false
+        mouseModeChangesDeferred = false
+        tdel?.mouseModeChanged (source: self)
 
         buffer.scrollTop = 0
         buffer.scrollBottom = rows-1
@@ -2767,6 +2850,8 @@ open class Terminal {
         return cell
     }
 
+    // These helpers do not reclaim styles. Only `setCurrentAttribute` does
+    // that. When the table is full, these cells use the default style.
     @inline(__always)
     private func makePackedCell(attribute: Attribute, scalar: UnicodeScalar,
                                 width: Int8) -> PackedCell
@@ -4178,6 +4263,23 @@ open class Terminal {
         tdel?.notify(source: self, title: title, body: body)
     }
 
+    // iTerm2's notification form, which many tools write:
+    //    ESC ] 9 ; [body] \a
+    // ConEmu numbers its own OSC 9 commands (9;1 sleep, 9;9 working directory,
+    // ...). Those are not notifications, so a body made of a number, alone or
+    // before a semicolon, is dropped.
+    func oscNotificationITerm2(_ data: ArraySlice<UInt8>) {
+        guard let body = terminalStringUTF8(data), !body.isEmpty else {
+            return
+        }
+        let number = body.prefix { $0.isASCII && $0.isNumber }
+        if !number.isEmpty, number.endIndex == body.endIndex || body[number.endIndex] == ";" {
+            log("SwiftTerm: Unknown OSC 9 command: \(number)")
+            return
+        }
+        tdel?.notify(source: self, title: "", body: body)
+    }
+
     @discardableResult
     func oscProgressReport(_ data: ArraySlice<UInt8>) -> Bool {
         guard let report = parseProgressReport(data) else {
@@ -4275,8 +4377,8 @@ open class Terminal {
         /// Parses the dimension specification ("auto", "N%", "Npx" or "N") and returns the enum value for it
         /// puts some artificial limits, to prevent bloat or attacks
         func parseDimension(_ kv: [String:String], key: String) -> ImageSizeRequest {
-            let artificialDimensionSizeLimit = 1024*4
-            let artificialColumnLimit = 200
+            let artificialDimensionSizeLimit = options.inlineImages.maximumDisplayDimension
+            let artificialColumnLimit = options.inlineImages.maximumExplicitColumns
             
             guard let v = kv [key] else {
                 return .auto
@@ -4287,10 +4389,10 @@ open class Terminal {
                 return .auto
             }
             if v.hasSuffix("px") {
-                if let n = Int (v.dropLast(2)), n > 0, n < artificialDimensionSizeLimit { return .pixels (n) }
+                if let n = Int (v.dropLast(2)), n > 0, n <= artificialDimensionSizeLimit { return .pixels (n) }
                 return .auto
             }
-            if let n = Int (v), n > 0, n < artificialColumnLimit { return .cells(n) }
+            if let n = Int (v), n > 0, n <= artificialColumnLimit { return .cells(n) }
             return .auto
         }
         
@@ -4942,6 +5044,7 @@ open class Terminal {
             // Clear scrollback (everything not in viewport)
             let scrollBackSize = buffer.lines.count - rows
             if scrollBackSize > 0 {
+                styleReclamationRetryBytes = 0
                 buffer.lines.trimStart (count: scrollBackSize)
                 buffer.linesTop = 0
                 buffer.yBase = max (buffer.yBase - scrollBackSize, 0)
@@ -5735,29 +5838,25 @@ open class Terminal {
             // https://marc.info/?l=bugtraq&m=104612710031920&w=2
             sendResponse (cc.OSC, "l", cc.ST)
         case [22, 0], [22, 0, 0]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 1]:
-            terminalIconStack = terminalIconStack + [iconTitle]
+            Self.pushTitleStack(&terminalIconStack, value: iconTitle)
         case [22, 2]:
-            terminalTitleStack = terminalTitleStack + [terminalTitle]
+            Self.pushTitleStack(&terminalTitleStack, value: terminalTitle)
         case [23, 0], [23, 0, 0]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 1]:
-            if let nt = terminalIconStack.last {
-                terminalIconStack = terminalIconStack.dropLast()
+            if let nt = terminalIconStack.popLast() {
                 setIconTitle(text: nt)
             }
         case [23, 2]:
-            if let nt = terminalTitleStack.last {
-                terminalTitleStack = terminalTitleStack.dropLast()
+            if let nt = terminalTitleStack.popLast() {
                 setTitle(text: nt)
             }
 
@@ -7411,7 +7510,7 @@ open class Terminal {
             case 47: // alt screen buffer
                 fallthrough
             case 1047: // alt screen buffer
-                activateAltBuffer (fillAttr: nil)
+                activateAltBuffer (fillAttr: nil, clearAltPointerShapes: par == 1049)
                 refresh (startRow: 0, endRow: rows - 1)
                 syncScrollArea ()
                 showCursor ()
@@ -8121,6 +8220,9 @@ open class Terminal {
      */
     public func parse (buffer: ArraySlice<UInt8>)
     {
+        if parseDepth == 0, styleReclamationRetryBytes > 0 {
+            styleReclamationRetryBytes = max(0, styleReclamationRetryBytes - buffer.count)
+        }
         parseDepth += 1
         defer {
             parseDepth -= 1
@@ -8150,6 +8252,9 @@ open class Terminal {
     /// Parses one borrowed batch and completes all parser effects before return.
     private func parseBorrowed(_ bytes: Span<UInt8>)
     {
+        if parseDepth == 0, styleReclamationRetryBytes > 0 {
+            styleReclamationRetryBytes = max(0, styleReclamationRetryBytes - bytes.count)
+        }
         parseDepth += 1
         defer {
             parseDepth -= 1
@@ -8533,6 +8638,7 @@ open class Terminal {
         options.rows = rows
         options.cols = cols
         let savedCursorHidden = cursorHidden
+        let hadDirectory = hostCurrentDirectory != nil
         setup (isReset: true)
         clearAllKittyImages()
         cursorHidden = savedCursorHidden
@@ -8546,6 +8652,9 @@ open class Terminal {
         // contentOffset of a buffer that no longer exists and renders blank until
         // some unrelated layout pass happens to correct it.
         tdel?.bufferActivated (source: self)
+        if hadDirectory {
+            tdel?.hostCurrentDirectoryUpdated(source: self)
+        }
     }
 
     // Support for:
@@ -9160,6 +9269,7 @@ open class Terminal {
     public func clearScrollback ()
     {
         // Only the normal buffer has scrollback
+        if normalBuffer.yBase > 0 { styleReclamationRetryBytes = 0 }
         normalBuffer.clearScrollback ()
         refresh (startRow: 0, endRow: self.rows - 1)
     }
@@ -9167,7 +9277,9 @@ open class Terminal {
     public func changeScrollback (_ newScrollback: Int?)
     {
         // Only the normal buffer has scrollback, the alt buffer should never have scrollback.
+        let previousLineCount = normalBuffer.lines.count
         normalBuffer.changeHistorySize(newScrollback)
+        if normalBuffer.lines.count < previousLineCount { styleReclamationRetryBytes = 0 }
 
         // Update the options to reflect the new scrollback size.
         options.scrollback = newScrollback ?? 0
@@ -9592,10 +9704,19 @@ open class Terminal {
         fatalError("Color matching is not implemented")
     }
     
+    static let maximumTitleStackDepth = 64
+
     var terminalTitle: String = ""              // The Xterm terminal title
     var iconTitle: String = ""                  // The Xterm minimized window title
     var terminalTitleStack: [String] = []
     var terminalIconStack: [String] = []
+
+    private static func pushTitleStack(_ stack: inout [String], value: String) {
+        if stack.count >= maximumTitleStackDepth {
+            stack.removeFirst(stack.count - maximumTitleStackDepth + 1)
+        }
+        stack.append(value)
+    }
     
     public func setTitle (text: String)
     {
@@ -9969,15 +10090,21 @@ open class Terminal {
                                                        limitedBy: lineMap.text.endIndex) else {
             return nil
         }
+        // A match can start inside the target Character (for example after a
+        // Unicode Prepend scalar like U+0600), where lowerBound > lastTargetIndex
+        // while still inside lastTarget's Character.
+        let lastTargetEnd = lastTargetIndex < lineMap.text.endIndex
+            ? lineMap.text.index(after: lastTargetIndex)
+            : lineMap.text.endIndex
 
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
             guard match.range.length > 0,
-                  let textRange = Range(match.range, in: lineMap.text)
+                  let textRange = lineMap.text.scalarRange(for: match.range)
             else {
                 continue
             }
-            if textRange.lowerBound > lastTargetIndex {
+            if textRange.lowerBound >= lastTargetEnd {
                 break
             }
             if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
@@ -10233,7 +10360,6 @@ open class Terminal {
         let pathChars = ghosttyImplicitPathCharacters
         let noTrailingPunctuation = #"(?<![,.])"#
         let noTrailingColon = #"(?<!:)"#
-        let trailingSpacesAtEOL = #"(?: +(?= *$))?"#
         let dottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.)"#
         let nonDottedPathLookahead = #"(?![\w\-.~:\/?#@!$&*+;=%]*\.)"#
         let dottedPathSpaceSegments = #"(?:(?<!:) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]*[\/.])*"#
@@ -10269,13 +10395,11 @@ open class Terminal {
             pathChars + "+" +
             dottedPathSpaceSegments +
             noTrailingColon +
-            trailingSpacesAtEOL +
             "|" +
             nonDottedPathLookahead +
             pathChars + "+" +
             anyPathSpaceSegments +
             noTrailingColon +
-            trailingSpacesAtEOL +
             ")"
 
         // Ghostty uses (?<!\$\d*) here, which is unsupported by ICU.
@@ -10286,8 +10410,7 @@ open class Terminal {
             bareRelativePathPrefix +
             pathChars + "+" +
             dottedPathSpaceSegments +
-            noTrailingColon +
-            trailingSpacesAtEOL
+            noTrailingColon
 
         let regex = schemeURLBranch + "|" + rootedOrRelativePathBranch + "|" + bareRelativePathBranch
         return try? NSRegularExpression(pattern: regex, options: [])
@@ -10439,10 +10562,13 @@ open class Terminal {
 
     private func suppressGhosttyLikeMatch(_ range: Range<String.Index>, in text: String) -> Bool
     {
-        guard range.lowerBound > text.startIndex else {
+        // A match can start inside a Character: U+0600 joins the letter after
+        // it. Then no Character ends before the match, so step by scalar.
+        let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex else {
             return false
         }
-        return text[text.index(before: range.lowerBound)] == "$"
+        return scalars[scalars.index(before: range.lowerBound)] == "$"
     }
 
 #endif
@@ -10663,6 +10789,10 @@ final class ViewTerminal: Terminal {
 
 // Default implementations
 public extension TerminalDelegate {
+    func supportsMousePointerShape(source: Terminal, shape: MousePointerShape) -> Bool { false }
+
+    func mousePointerShapeChanged(source: Terminal) {}
+
     func clipboardReadRequest(source: Terminal, selection: String) -> Bool { false }
 
     func cursorStyleChanged (source: Terminal, newStyle: CursorStyle)
@@ -10814,6 +10944,9 @@ public extension TerminalDelegate {
         completion: @escaping @Sendable (KittyClipboardPermissionResult) -> Void
     ) -> Bool {
         false
+    }
+
+    func kittyGraphicsAnimationFrameChanged(source: Terminal) {
     }
 #endif
     

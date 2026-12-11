@@ -202,7 +202,7 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             ("IPv6 address https://[2001:db8::1]:8080/path", "https://[2001:db8::1]:8080/path"),
             ("IPv6 address https://[2001:db8::1]:8080(foo)", "https://[2001:db8::1]:8080"),
             ("../example.py", "../example.py"),
-            ("../example.py ", "../example.py "),
+            ("../example.py ", "../example.py"),
             ("first time ../example.py contributor ", "../example.py"),
             ("src/config/url.zig", "src/config/url.zig"),
             ("app/folder/file.rb:1", "app/folder/file.rb:1"),
@@ -216,7 +216,7 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
             ("  - shared/src/foo/SomeItem.m:12, shared/src/", "shared/src/foo/SomeItem.m:12"),
             ("foo.local/share", "foo.local/share"),
             ("2024/report.txt", "2024/report.txt"),
-            ("./spaces-end.   ", "./spaces-end.   "),
+            ("./spaces-end.   ", "./spaces-end."),
             ("./space middle", "./space middle")
         ]
 
@@ -285,5 +285,33 @@ final class GhosttyImplicitLinkDetectionTests: TerminalDelegate {
 
         let row2 = terminal.link(at: .buffer(Position(col: 2, row: 2)), mode: .explicitAndImplicit)
         #expect(row2 == input)
+    }
+
+    /// These characters join the letter after them into one `Character`, so
+    /// the URL starts inside the first `Character` of the line.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testLookupOfAURLThatStartsInsideACharacter(_ prefix: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        terminal.feed(text: prefix + "https://example.com")
+
+        let firstCell = terminal.link(at: .buffer(Position(col: 0, row: 0)), mode: .explicitAndImplicit)
+        #expect(firstCell == "https://example.com")
+
+        let interior = terminal.link(at: .buffer(Position(col: 5, row: 0)), mode: .explicitAndImplicit)
+        #expect(interior == "https://example.com")
+
+        let midLine = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 4))
+        midLine.feed(text: "foo " + prefix + "https://example.com")
+
+        #expect(midLine.link(at: .buffer(Position(col: 3, row: 0)), mode: .explicitAndImplicit) == nil)
+        #expect(midLine.link(at: .buffer(Position(col: 4, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+        #expect(midLine.link(at: .buffer(Position(col: 9, row: 0)), mode: .explicitAndImplicit) == "https://example.com")
+    }
+
+    /// A `Prepend` character also joins a following `$` into one `Character`;
+    /// stepping by scalar must still suppress a `$`-prefixed path match.
+    @Test(arguments: ["\u{600}", "\u{6dd}", "\u{d4e}", "\u{110bd}"])
+    func testDollarSuppressionStillAppliesAfterPrependCharacter(_ prefix: String) {
+        assertNoImplicitMatch(input: prefix + "$10/bar.txt")
     }
 }
