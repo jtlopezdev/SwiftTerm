@@ -158,10 +158,9 @@ extension TerminalView {
             return (ObjectIdentifier(terminal), bracketed, bytes)
         }
         if let bytes { return inputSender.deliverPaste(bytes) }
-        guard let approval else { return }
 
         var awaitingDecision = true
-        approval.confirm(text) { [weak self] approved in
+        approval?.confirm(text) { [weak self] approved in
             guard awaitingDecision else { return }
             awaitingDecision = false
             guard approved, let self else { return }
