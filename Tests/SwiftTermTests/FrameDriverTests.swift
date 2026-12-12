@@ -443,9 +443,12 @@ struct FrameDriverTests {
 
         let serial = terminal.terminalLock.withLock { terminal.kittyAnimationTimerSerial }
         let afterGap = TerminalEventTime.now().uptimeNanoseconds + 61_000_000_000
+        let timerTarget = Locked(terminal)
         func fireOnBackgroundQueue(serial: UInt64) async {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 DispatchQueue.global().async {
+                    // The timer takes the terminal lock itself and notifies the delegate after releasing it.
+                    let terminal = timerTarget.withLock { $0 }
                     terminal.fireKittyAnimationTimer(serial: serial, monotonicNanoseconds: afterGap)
                     done.resume()
                 }
