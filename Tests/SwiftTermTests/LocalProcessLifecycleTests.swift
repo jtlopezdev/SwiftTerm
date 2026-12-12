@@ -12,6 +12,124 @@ import XCTest
 @testable import SwiftTerm
 
 final class LocalProcessLifecycleTests: XCTestCase {
+    func testCheckedLaunchRejectsTruncatedPathsBeforeFork() {
+        let delegate = LifecycleDelegate()
+        let process = LocalProcess(delegate: delegate)
+        for (target, fallback) in [("/\0ignored", "/"), ("/", "/\0ignored")] {
+            let result = process.startProcessChecked(executable: "/bin/true",
+                currentDirectory: target, fallbackDirectory: fallback)
+            guard case .failure(.forkFailed(EINVAL)) = result else {
+                return XCTFail("An embedded NUL must never silently select the prefix")
+            }
+            XCTAssertFalse(process.running)
+            XCTAssertNil(process.launchDirectory)
+        }
+    }
+
+    func testMissingDirectoryPreventsExecAndAllowsRelaunch() throws {
+        try checkDirectoryFailure(fallback: nil, expected: ENOENT)
+    }
+
+    func testMissingDirectoryAndUnusableFallbackReportTheFinalError() throws {
+        try checkDirectoryFailure(fallback: "/bin/sh", expected: ENOTDIR)
+    }
+
+    private func checkDirectoryFailure(fallback: String?, expected: Int32) throws {
+        let queue = DispatchQueue(label: "SwiftTerm.missing-directory")
+        let delegate = LifecycleDelegate()
+        let process = LocalProcess(delegate: delegate, dispatchQueue: queue)
+        XCTAssertNil(process.launchDirectory)
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let failures = Locked<[LocalProcessError]>([])
+        let finished = expectation(description: "directory failure delivered")
+        delegate.onFailure = { error in
+            failures.withLock { $0.append(error) }
+            finished.fulfill()
+        }
+        delegate.onTermination = {
+            XCTFail("A failed directory change must not deliver a shell exit")
+            finished.fulfill()
+        }
+        process.startProcess(executable: "/bin/sh", args: ["-c", "printf unintended-exec"],
+                             currentDirectory: missing.path, fallbackDirectory: fallback)
+        wait(for: [finished], timeout: 5)
+        queue.sync {}
+        XCTAssertEqual(failures.withLock { $0 }, [.directoryChangeFailed(expected)])
+        XCTAssertEqual(process.launchDirectory, .failed(expected))
+        XCTAssertEqual(String(decoding: delegate.receivedData, as: UTF8.self), "")
+        XCTAssertNil(delegate.exitCode)
+        XCTAssertFalse(process.running)
+        XCTAssertFalse(process.windingDown)
+        XCTAssertEqual(process.shellPid, 0)
+        XCTAssertEqual(process.childfd, -1)
+
+        let relaunched = expectation(description: "next session terminated")
+        delegate.onTermination = { relaunched.fulfill() }
+        try process.startProcessChecked(executable: "/bin/sh", args: ["-c", "exit 0"]).get()
+        XCTAssertNil(process.launchDirectory)
+        wait(for: [relaunched], timeout: 5)
+        queue.sync {}
+        XCTAssertEqual(delegate.exitCode, 0)
+        XCTAssertNil(process.launchDirectory)
+        XCTAssertEqual(failures.withLock { $0 }, [.directoryChangeFailed(expected)])
+    }
+
+    func testMissingDirectoryUsesFallbackBeforeExecAndReportsItWhileRunning() throws {
+        let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("月 \(UUID())")
+        try FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: fallback) }
+        let queue = DispatchQueue(label: "SwiftTerm.directory-fallback")
+        let delegate = LifecycleDelegate()
+        let process = LocalProcess(delegate: delegate, dispatchQueue: queue)
+        defer { process.terminate() }
+        let finished = expectation(description: "fallback session terminated")
+        delegate.onFailure = { error in
+            XCTFail("The fallback was usable, but launch failed with \(error)")
+            finished.fulfill()
+        }
+        delegate.onTermination = { finished.fulfill() }
+
+        // Compare the child's actual directory by identity, allowing /private aliases.
+        let script = #"test . -ef "$1" && stty -echo && printf ready && read line"#
+        try process.startProcessChecked(
+            executable: "/bin/sh", args: ["-c", script, "sh", fallback.path],
+            currentDirectory: fallback.appendingPathComponent("gone").path,
+            fallbackDirectory: fallback.path).get()
+        XCTAssertTrue(waitUntil(timeout: 5) { delegate.receivedByteCount >= 5 || !process.running })
+        XCTAssertEqual(delegate.receivedData, Array("ready".utf8))
+        XCTAssertEqual(process.launchDirectory, .ready(fallback.path))
+        let duplicate = process.startProcessChecked(executable: "/bin/true", currentDirectory: "/")
+        guard case .failure(.alreadyRunning) = duplicate else {
+            return XCTFail("Attempting to replace an active session must fail")
+        }
+        XCTAssertEqual(process.launchDirectory, .ready(fallback.path))
+        process.send(data: ArraySlice("finish\n".utf8))
+        wait(for: [finished], timeout: 5)
+        queue.sync {}
+        XCTAssertEqual(delegate.exitCode, 0)
+        XCTAssertEqual(process.launchDirectory, .ready(fallback.path))
+        XCTAssertEqual(delegate.receivedData, Array("ready".utf8))
+    }
+
+    func testSuccessfulDirectoryChangePreservesShellExit127() {
+        let queue = DispatchQueue(label: "SwiftTerm.directory-exit-127")
+        let delegate = LifecycleDelegate()
+        let process = LocalProcess(delegate: delegate, dispatchQueue: queue)
+        let finished = expectation(description: "ordinary exit delivered")
+        delegate.onFailure = { error in
+            XCTFail("An ordinary shell exit was reported as \(error)")
+            finished.fulfill()
+        }
+        delegate.onTermination = { finished.fulfill() }
+        process.startProcess(executable: "/bin/sh", args: ["-c", "test . -ef / && printf started; exit 127"],
+                             currentDirectory: "/", fallbackDirectory: "/bin")
+        wait(for: [finished], timeout: 5)
+        queue.sync {}
+        XCTAssertEqual(delegate.receivedData, Array("started".utf8))
+        XCTAssertEqual(delegate.exitCode, 127)
+        XCTAssertEqual(process.launchDirectory, .ready("/"))
+    }
+
     func testUncheckedLaunchFailureNotifiesDelegateAndBlocksRelaunchUntilDelivery() {
         let queue = DispatchQueue(label: "SwiftTerm.launch-failure")
         queue.suspend()

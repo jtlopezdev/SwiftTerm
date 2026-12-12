@@ -74,7 +74,8 @@ struct MacUntrustedLinkTests {
     @Test func acceptsTheMachineHostnameWithoutBypassingFileChecks() throws {
         var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
         try #require(gethostname(&buffer, buffer.count - 1) == 0)
-        let hostname = String(cString: buffer)
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        let hostname = String(decoding: bytes, as: UTF8.self)
         let shortName = hostname.hasSuffix(".local") ? String(hostname.dropLast(6)) : hostname
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
