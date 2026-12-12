@@ -22,14 +22,6 @@ import Darwin
 @testable import SwiftTerm
 
 final class KittyQueryTransmissionTests {
-    #if canImport(Darwin)
-    // Darwin's public shm_open is variadic; call the fixed-arity syscall shim.
-    @_silgen_name("__shm_open")
-    #else
-    @_silgen_name("shm_open")
-    #endif
-    private static func swiftShmOpen(_ name: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
-
     private final class CaptureDelegate: TerminalDelegate {
         var sent: [UInt8] = []
 
@@ -141,7 +133,7 @@ final class KittyQueryTransmissionTests {
         let (terminal, delegate) = makeTerminal(localMediaPolicy: .sharedMemory)
         // Keep the name below the macOS shared memory name limit.
         let name = "/stq-" + UUID().uuidString.prefix(16)
-        let fd = name.withCString { Self.swiftShmOpen($0, O_CREAT | O_EXCL | O_RDWR, 0o600) }
+        let fd = name.withCString { testShmOpen($0, O_CREAT | O_EXCL | O_RDWR, 0o600) }
         try #require(fd >= 0)
         defer {
             close(fd)
@@ -158,7 +150,7 @@ final class KittyQueryTransmissionTests {
 
         #expect(delegate.text == "\u{1b}_Gi=307;OK\u{1b}\\")
         #expect((terminal.kittyGraphicsState.imagesById[307] == nil) == (action == "q"))
-        let reopened = name.withCString { Self.swiftShmOpen($0, O_RDONLY, 0) }
+        let reopened = name.withCString { testShmOpen($0, O_RDONLY, 0) }
         let reopenError = errno
         defer { if reopened >= 0 { close(reopened) } }
         #expect(reopened < 0)

@@ -13,17 +13,17 @@ import Musl
 
 @testable import SwiftTerm
 
-final class KittyTransmissionTests {
-    #if !os(Windows)
-    #if canImport(Darwin)
-    // Darwin's public shm_open is variadic; call the fixed-arity syscall shim.
-    @_silgen_name("__shm_open")
-    #else
-    @_silgen_name("shm_open")
-    #endif
-    private static func swiftShmOpen(_ name: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
-    #endif
+#if !os(Windows)
+#if canImport(Darwin)
+// Darwin's public shm_open is variadic; call the fixed-arity syscall shim.
+@_silgen_name("__shm_open")
+#else
+@_silgen_name("shm_open")
+#endif
+func testShmOpen(_ name: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
+#endif
 
+final class KittyTransmissionTests {
     private func makeTerminal(trustedTemporaryDirectory: URL? = nil) -> Terminal {
         let graphics = KittyGraphicsConfiguration(
             localMediaPolicy: .all,
@@ -56,7 +56,7 @@ final class KittyTransmissionTests {
 
     #if !os(Windows)
     private static func createSharedMemory(name: String, bytes: [UInt8]) -> (ok: Bool, errorCode: Int32) {
-        let fd = name.withCString { KittyTransmissionTests.swiftShmOpen($0, O_CREAT | O_EXCL | O_RDWR, 0o600) }
+        let fd = name.withCString { testShmOpen($0, O_CREAT | O_EXCL | O_RDWR, 0o600) }
         guard fd >= 0 else {
             return (false, errno)
         }
@@ -238,7 +238,7 @@ final class KittyTransmissionTests {
             t.kittyGraphicsState.imagesById[1] != nil,
             "response: \(delegate.sentData.last.map { String(decoding: $0, as: UTF8.self) } ?? "none")")
 
-        let reopen = name.withCString { KittyTransmissionTests.swiftShmOpen($0, O_RDONLY, 0) }
+        let reopen = name.withCString { testShmOpen($0, O_RDONLY, 0) }
         #expect(reopen < 0)
     }
 
@@ -286,7 +286,7 @@ final class KittyTransmissionTests {
 
     private static func reopenSharedMemory(_ name: String) -> (fd: Int32, error: Int32) {
         name.withCString { path in
-            let fd = KittyTransmissionTests.swiftShmOpen(path, O_RDONLY, 0)
+            let fd = testShmOpen(path, O_RDONLY, 0)
             return (fd, fd < 0 ? errno : 0)
         }
     }

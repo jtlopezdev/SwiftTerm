@@ -62,9 +62,12 @@ struct SearchHighlightTests {
         view.withTerminal { $0.cols }
     }
 
+    // The row counter exists only in Debug. Keep the snapshot and pixel checks in both configurations.
+#if DEBUG
     private func translatedRows(_ view: TerminalView) -> Int {
         view.withTerminal { _ in view.search.testingVisibleRowsTranslated }
     }
+#endif
 
     private func attributes(_ snapshot: TerminalSnapshot, view: TerminalView, row: Int,
                             column: Int) -> [NSAttributedString.Key: Any] {
@@ -118,11 +121,15 @@ struct SearchHighlightTests {
         view.feed(text: "foo bar foo")
         #expect(view.findNext("foo", scrollToResult: false))
         let snapshot = TerminalSnapshot()
+#if DEBUG
         let before = translatedRows(view)
+#endif
 
         refresh(snapshot, from: view)
         #expect(snapshot.searchMatchRows.allSatisfy { $0.isEmpty })
+#if DEBUG
         #expect(translatedRows(view) == before)
+#endif
 
         view.highlightsAllSearchMatches = true
         refresh(snapshot, from: view)
@@ -140,22 +147,32 @@ struct SearchHighlightTests {
         view.findNext("foo", scrollToResult: false)
         let snapshot = TerminalSnapshot()
         refresh(snapshot, from: view)
+#if DEBUG
         let first = translatedRows(view)
         #expect(first > 0)
+#endif
 
         refresh(snapshot, from: view)
+#if DEBUG
         #expect(translatedRows(view) == first, "no change, no search")
+#endif
 
         view.feed(text: "\r\nmore foo")
         refresh(snapshot, from: view)
+#if DEBUG
         #expect(translatedRows(view) > first)
+#endif
         #expect(snapshot.searchMatchRows[1] == [5..<8], "new output is highlighted")
 
         // Content changed with no call to the view: the row copy sees it.
+#if DEBUG
         let afterFeed = translatedRows(view)
+#endif
         view.withTerminal { $0.feed(text: "\r\nfoo") }
         refresh(snapshot, from: view)
+#if DEBUG
         #expect(translatedRows(view) > afterFeed)
+#endif
         #expect(snapshot.searchMatchRows[2] == [0..<3])
     }
 
@@ -167,11 +184,15 @@ struct SearchHighlightTests {
         view.findNext("foo", scrollToResult: false)
         let snapshot = TerminalSnapshot()
         refresh(snapshot, from: view)
+#if DEBUG
         let first = translatedRows(view)
+#endif
 
         view.withTerminal { _ in view.search.invalidate() }
         refresh(snapshot, from: view)
+#if DEBUG
         #expect(translatedRows(view) == first)
+#endif
         #expect(snapshot.searchMatchRows[0] == [0..<3, 8..<11])
     }
 
@@ -187,11 +208,15 @@ struct SearchHighlightTests {
         refresh(snapshot, from: view)
         #expect(view.withTerminal { $0.displayBuffer.lines[snapshot.firstRow].isWrapped })
         #expect(snapshot.searchMatchRows[0] == [0..<3])
+#if DEBUG
         let first = translatedRows(view)
+#endif
 
         view.withTerminal { _ in view.search.invalidate() }
         refresh(snapshot, from: view)
+#if DEBUG
         #expect(translatedRows(view) > first)
+#endif
     }
 
     /// The find bar's paths. A find with no bar on screen changes no
@@ -250,10 +275,14 @@ struct SearchHighlightTests {
 
         // In time again, but before the retry time: no search.
         view.withTerminal { _ in view.search.visibleMatchTimeLimit = 10_000_000_000 }
+#if DEBUG
         let before = translatedRows(view)
+#endif
         view.feed(text: "\r\nfoo")
         refresh(snapshot, from: view)
+#if DEBUG
         #expect(translatedRows(view) == before)
+#endif
         #expect(snapshot.searchMatchRows.allSatisfy { $0.isEmpty })
     }
 
@@ -298,10 +327,14 @@ struct SearchHighlightTests {
         view.findNext("foo", scrollToResult: false)
         let snapshot = TerminalSnapshot()
         view.feed(text: "\u{1b}[?2026h")
+#if DEBUG
         let before = translatedRows(view)
+#endif
 
         #expect(refresh(snapshot, from: view) == .frozen)
+#if DEBUG
         #expect(translatedRows(view) == before)
+#endif
 
         view.feed(text: "\u{1b}[?2026l")
         #expect(refresh(snapshot, from: view) == .refreshed)
@@ -585,7 +618,7 @@ struct SearchHighlightTests {
     }
 
     /// BGRA.
-    @Test(.enabled(if: MetalRowCacheTests.metalIsUsable)) func metalPaintsTheMatchColor() throws {
+    @Test(.enabled(if: MetalTerminalRenderer.shaderLibraryIsAvailable)) func metalPaintsTheMatchColor() throws {
         let view = makePixelView()
         let before = try #require(metalCenterPixel(view))
         #expect(before[2] < 20)
