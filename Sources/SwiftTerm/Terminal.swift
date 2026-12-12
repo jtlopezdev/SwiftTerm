@@ -4204,6 +4204,20 @@ open class Terminal {
         getKittyClipboardProtocol().paste(request, allowUnsafe: allowUnsafe)
     }
 
+    /// Encode and register once on the terminal's processing thread. Apple
+    /// views hold the terminal lock here and deliver the owned bytes after unlocking.
+    func prepareTextPaste(_ text: String, allowUnsafe: Bool) -> [UInt8]? {
+        let encoded = TerminalPaste.encode(
+            text,
+            bracketed: bracketedPasteMode,
+            terminalControlBytes: tdel?.terminalControlBytesForPaste(source: self)
+                ?? TerminalPasteControls.approximateTerminalControlBytes,
+            allowUnsafe: allowUnsafe)
+        guard case .encoded(let bytes) = encoded else { return nil }
+        registerUserInput(bytes[...])
+        return bytes
+    }
+
     /// Re-reads the host's OSC 5522 capability set.
     ///
     /// A host that changes its clipboard services must call this. Loss of the

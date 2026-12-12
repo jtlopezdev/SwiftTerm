@@ -65,6 +65,12 @@ private final class CapturingLocalProcessTerminalView: LocalProcessTerminalView 
         return String(decoding: view.sent, as: UTF8.self)
     }
 
+    @MainActor @Test func localTextPasteStillUsesTheViewDelegateBeforeReturning() {
+        let view = makeView()
+        view.pasteText("local")
+        #expect(view.sent == Array("local".utf8))
+    }
+
     @MainActor @Test func processDelegateCapabilitiesReachTheCore() async {
         let view = makeView()
         // No host yet: the view answers for itself and serves nothing.
