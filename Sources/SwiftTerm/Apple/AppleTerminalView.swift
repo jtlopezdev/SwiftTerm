@@ -1319,26 +1319,29 @@ public struct TerminalViewStateSnapshot: Sendable {
     }
 }
 
-/// Delivers input to one main-actor sink in FIFO order.
+/// Delivers main-actor input in FIFO order, including nested delegate sends.
 ///
 /// At most one drain task is pending. The queue preserves the order in which
-/// callers enter ``enqueue(_:)`` without relying on unstructured task order.
+/// callers enter ``enqueue(_:using:)`` without relying on unstructured task order.
 private final class TerminalInputMainActorDelivery: Sendable {
+    typealias Sink = @MainActor @Sendable ([UInt8]) -> Void
+    private typealias Payload = (bytes: [UInt8], sink: Sink)
+
     private struct State: Sendable {
-        var pending: [[UInt8]] = []
+        var pending: [Payload] = []
         var drainScheduled = false
     }
 
     private let state = Locked(State())
-    private let sink: @MainActor @Sendable ([UInt8]) -> Void
+    private let delegate: Sink
 
-    init(sink: @escaping @MainActor @Sendable ([UInt8]) -> Void) {
-        self.sink = sink
+    init(delegate: @escaping Sink) {
+        self.delegate = delegate
     }
 
-    func enqueue(_ bytes: [UInt8]) {
+    func enqueue(_ bytes: [UInt8], using sink: Sink? = nil) {
         let shouldSchedule = state.withLock { state in
-            state.pending.append(bytes)
+            state.pending.append((bytes, sink ?? delegate))
             guard !state.drainScheduled else { return false }
             state.drainScheduled = true
             return true
@@ -1355,7 +1358,7 @@ private final class TerminalInputMainActorDelivery: Sendable {
     @MainActor
     private func drain() {
         while true {
-            let batch = state.withLock { state -> [[UInt8]]? in
+            let batch = state.withLock { state -> [Payload]? in
                 guard !state.pending.isEmpty else {
                     state.drainScheduled = false
                     return nil
@@ -1365,7 +1368,7 @@ private final class TerminalInputMainActorDelivery: Sendable {
                 return batch
             }
             guard let batch else { return }
-            for bytes in batch {
+            for (bytes, sink) in batch {
                 sink(bytes)
             }
         }
@@ -1381,8 +1384,8 @@ public final class TerminalInputSender: Sendable {
     private struct State: Sendable {
         var registerInput: (@Sendable ([UInt8], Bool) -> Void)?
         var notifyUI: (@MainActor @Sendable () -> Void)?
-        var deliver: (@Sendable ([UInt8]) -> Void)?
-        var deliverOnMain: (@MainActor @Sendable ([UInt8]) -> Void)?
+        var processDelivery: (@Sendable ([UInt8]) -> Void)?
+        var mainDelivery: TerminalInputMainActorDelivery?
     }
 
     private let state = Locked(State())
@@ -1391,14 +1394,12 @@ public final class TerminalInputSender: Sendable {
     fileprivate func configure(
         registerInput: @escaping @Sendable ([UInt8], Bool) -> Void,
         notifyUI: @escaping @MainActor @Sendable () -> Void,
-        deliver: @escaping @Sendable ([UInt8]) -> Void,
-        deliverOnMain: @escaping @MainActor @Sendable ([UInt8]) -> Void
+        deliverToDelegate: @escaping TerminalInputMainActorDelivery.Sink
     ) {
         state.withLock { state in
             state.registerInput = registerInput
             state.notifyUI = notifyUI
-            state.deliver = deliver
-            state.deliverOnMain = deliverOnMain
+            state.mainDelivery = TerminalInputMainActorDelivery(delegate: deliverToDelegate)
         }
     }
 
@@ -1406,10 +1407,15 @@ public final class TerminalInputSender: Sendable {
     func replaceDelivery(
         _ deliver: @escaping @Sendable ([UInt8]) -> Void
     ) {
-        state.withLock { state in
-            state.deliver = deliver
-            state.deliverOnMain = { bytes in deliver(bytes) }
-        }
+        state.withLock { $0.processDelivery = deliver }
+    }
+
+    /// The terminal already registered these bytes. Keep the view delegate's
+    /// paste route even when a local process handles keystrokes directly.
+    /// Both locks are released before the FIFO calls a potentially reentrant host.
+    @MainActor
+    func deliverPaste(_ bytes: [UInt8]) {
+        state.snapshot().mainDelivery?.enqueue(bytes)
     }
 
     /// Sends one input payload. Serial calls preserve their delivery order.
@@ -1421,22 +1427,23 @@ public final class TerminalInputSender: Sendable {
 
     func send(data: ArraySlice<UInt8>, reportsUserInput: Bool) {
         let bytes = Array(data)
-        let handlers = state.withLock {
-            (register: $0.registerInput, notify: $0.notifyUI,
-             deliver: $0.deliver, deliverOnMain: $0.deliverOnMain)
-        }
-        handlers.register?(bytes, reportsUserInput)
+        let handlers = state.snapshot()
+        handlers.registerInput?(bytes, reportsUserInput)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                handlers.notify?()
-                handlers.deliverOnMain?(bytes)
+                handlers.notifyUI?()
+                handlers.mainDelivery?.enqueue(bytes, using: handlers.processDelivery)
             }
             return
         }
-        if let notify = handlers.notify {
+        if let notify = handlers.notifyUI {
             Task { @MainActor in notify() }
         }
-        handlers.deliver?(bytes)
+        if let deliver = handlers.processDelivery {
+            deliver(bytes)
+        } else {
+            handlers.mainDelivery?.enqueue(bytes)
+        }
     }
 }
 
@@ -1678,14 +1685,12 @@ extension TerminalView {
             guard let self else { return }
             self.terminalDelegate?.send(source: self, data: bytes[...])
         }
-        let mainDelivery = TerminalInputMainActorDelivery(sink: deliverOnMain)
         inputSender.configure(
             registerInput: { bytes, reportsUserInput in
                 owner.registerUserInput(bytes, reportsUserInput: reportsUserInput)
             },
             notifyUI: notifyUI,
-            deliver: { bytes in mainDelivery.enqueue(bytes) },
-            deliverOnMain: { bytes in mainDelivery.enqueue(bytes) })
+            deliverToDelegate: deliverOnMain)
     }
 
     @MainActor

@@ -975,16 +975,9 @@ final class KittyClipboardProtocol: @unchecked Sendable {
         }
 
         guard let text = request.text else { return .failed }
-        let encoded = TerminalPaste.encode(
-            text,
-            bracketed: terminal.bracketedPasteMode,
-            terminalControlBytes: terminal.tdel?.terminalControlBytesForPaste(source: terminal)
-                ?? TerminalPasteControls.approximateTerminalControlBytes,
-            allowUnsafe: allowUnsafe)
-        guard case .encoded(let bytes) = encoded else {
+        guard let bytes = terminal.prepareTextPaste(text, allowUnsafe: allowUnsafe) else {
             return .rejected
         }
-        terminal.registerUserInput(bytes[...])
         terminal.tdel?.send(source: terminal, data: bytes[...])
         return .textSent
     }
