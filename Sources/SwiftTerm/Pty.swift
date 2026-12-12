@@ -58,9 +58,23 @@ public class PseudoTerminalHelpers {
      *
      * - Returns: nil on error, or a tuple containing the process ID, and the file descriptor to the primary side of the newly created pseudo-terminal.
      * The primary descriptor is close-on-exec. On nil, `errno` has the cause.
+     * A child that cannot enter currentDirectory exits with status 127 before exec.
+     * Use LocalProcess for a distinct directory failure callback.
      */
     public static func fork (andExec: String, args: [String], env: [String], currentDirectory: String? = nil, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
     {
+        fork(andExec: andExec, args: args, env: env, currentDirectory: currentDirectory,
+             fallbackDirectory: nil, report: -1, desiredWindowSize: &desiredWindowSize)
+    }
+
+    static func fork(andExec: String, args: [String], env: [String], currentDirectory: String?,
+                     fallbackDirectory: String?, report: Int32,
+                     desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
+    {
+        guard currentDirectory?.utf8.contains(0) != true, fallbackDirectory?.utf8.contains(0) != true else {
+            errno = EINVAL
+            return nil
+        }
         guard let cArgs = allocateCStringArray(args) else {
             return nil
         }
@@ -75,22 +89,20 @@ public class PseudoTerminalHelpers {
         }
 
         var cCurrentDirectory: UnsafeMutablePointer<CChar>?
-        if let currentDirectory {
-            guard let duplicatedCurrentDirectory = strdup(currentDirectory) else {
-                free(cExecutable)
-                freeCStringArray(cEnv)
-                freeCStringArray(cArgs)
-                return nil
-            }
-            cCurrentDirectory = duplicatedCurrentDirectory
-        }
-
+        var cFallback: UnsafeMutablePointer<CChar>?
         defer {
             freeCStringArray(cArgs)
             freeCStringArray(cEnv)
             free(cExecutable)
-            if let cCurrentDirectory {
-                free(cCurrentDirectory)
+            free(cCurrentDirectory)
+            free(cFallback)
+        }
+        if let currentDirectory {
+            cCurrentDirectory = strdup(currentDirectory)
+            guard cCurrentDirectory != nil else { return nil }
+            if let fallbackDirectory {
+                cFallback = strdup(fallbackDirectory)
+                guard cFallback != nil else { return nil }
             }
         }
 
@@ -132,7 +144,23 @@ public class PseudoTerminalHelpers {
                 _exit(127)
             }
             if let cCurrentDirectory {
-                _ = chdir(cCurrentDirectory)
+                // Zero selects the requested path, -1 the fallback, and a
+                // positive errno means no program may run in the inherited cwd.
+                var result: Int32 = 0
+                if chdir(cCurrentDirectory) != 0 {
+                    if let cFallback, chdir(cFallback) == 0 {
+                        result = -1
+                    } else {
+                        result = errno
+                    }
+                }
+                if report >= 0 {
+                    let size = MemoryLayout<Int32>.size
+                    var count: Int
+                    repeat { count = write(report, &result, size) } while count < 0 && errno == EINTR
+                    if count != size { _exit(127) }
+                }
+                if result > 0 { _exit(127) }
             }
             
             _ = execve(cExecutable, cArgs.base, cEnv.base)

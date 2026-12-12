@@ -150,6 +150,7 @@ private struct LocalProcessSessionState {
     var phase: LocalProcessPhase = .idle
     var childfd: Int32 = -1
     var shellPid: pid_t = 0
+    var directory: LaunchDirectoryReport?
     var terminationDuringStart: LocalProcessTerminationRequest?
     var reaper: LocalProcessChildReaper?
     var pipeline: TerminalIOPipeline?
@@ -185,6 +186,7 @@ public enum LocalProcessError: Error, Equatable, Sendable {
     case alreadyRunning
     case notRunning
     case forkFailed(Int32)
+    case directoryChangeFailed(Int32)
     case writeChannelFailed(Int32)
     case writeFailed(code: Int32, bytesWritten: Int)
     case descriptorDuplicationFailed(Int32)
@@ -199,7 +201,8 @@ public protocol LocalProcessDelegate: AnyObject {
     /// - Parameter exitCode: the normalized exit status from 0 through 255, or nil when the process ended because of a signal, the wait failed
     func processTerminated (_ source: LocalProcess, exitCode: Int32?)
 
-    /// Reports an unchecked launch failure on the delivery queue.
+    /// Reports an unchecked launch failure or an asynchronous directory
+    /// failure (including checked launches) on the delivery queue.
     /// No processTerminated callback follows this failure.
     func processFailedToStart(_ source: LocalProcess, error: LocalProcessError)
 
@@ -280,6 +283,12 @@ public class LocalProcess {
     /// check for a positive value before passing it to `kill` — `kill(0, sig)`
     /// signals the caller's own process group.
     public var shellPid: pid_t { session.withLock { $0.shellPid } }
+
+    /// A nonblocking snapshot, retained until the next accepted launch.
+    /// Nil when no directory was requested or the child died before reporting.
+    public var launchDirectory: LocalProcessLaunchDirectory? {
+        session.withLock { $0.directory?.sample() }
+    }
 
     /// Reads the shell and foreground groups while the PTY is still published.
     /// The reader is safe on the parser thread and does not retain the process.
@@ -623,17 +632,23 @@ public class LocalProcess {
     }
 
     private func finishTermination(generation: UInt64, exitCode: Int32?) {
-        let shouldDeliver = session.withLock { state -> Bool in
+        let completion = session.withLock { state -> Result<Void, LocalProcessError>? in
             guard state.generation == generation,
                   state.phase == .windingDown else {
-                return false
+                return nil
             }
             state.phase = .idle
-            return true
+            if case .failed(let code) = state.directory?.sample(childExited: true) {
+                return .failure(.directoryChangeFailed(code))
+            }
+            return .success(())
         }
-        guard shouldDeliver else { return }
+        guard let completion else { return }
         let delegate = delegateReference.withLock { $0.value }
-        delegate?.processTerminated(self, exitCode: exitCode)
+        switch completion {
+        case .failure(let error): delegate?.processFailedToStart(self, error: error)
+        case .success: delegate?.processTerminated(self, exitCode: exitCode)
+        }
     }
     
     /**
@@ -643,24 +658,26 @@ public class LocalProcess {
      * - Parameter environment: an array of environment variables to pass to the child process, if this is null, this picks a good set of defaults from `Terminal.getEnvironmentVariables`.
      * - Parameter execName: If provided, this is used as the Unix argv[0] parameter, otherwise, the executable is used as the args [0], this is used when the intent is to set a different process name than the file that backs it.
      *
-     * A fork or input-channel failure is reported on the delivery queue through
+     * The child must enter currentDirectory or, if supplied, fallbackDirectory before exec.
+     * A directory, fork or input-channel failure is reported on the delivery queue through
      * `processFailedToStart` with a typed error.
      * The call is silently ignored while a previous session is still active,
      * which includes the `windingDown` window after `running` turns false.
      * To relaunch, call this from inside `processTerminated`, or wait until
      * both `running` and `windingDown` are false.
      */
-    public func startProcess(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil)
+    public func startProcess(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil, fallbackDirectory: String? = nil)
      {
-        _ = startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, notifyLaunchFailure: true)
+        _ = startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, fallbackDirectory: fallbackDirectory, notifyLaunchFailure: true)
     }
 
     /// Starts a PTY session and reports busy, fork, or input-channel failure.
-    /// Success means the PTY and I/O channels exist. An exec failure is still
+    /// Success means the PTY and I/O channels exist. A failed directory change
+    /// is delivered through processFailedToStart. An exec failure is still
     /// reported through processTerminated with exit code 127.
     @discardableResult
-    public func startProcessChecked(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil) -> Result<Void, LocalProcessError> {
-        startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory)
+    public func startProcessChecked(executable: String = "/bin/bash", args: [String] = [], environment: [String]? = nil, execName: String? = nil, currentDirectory: String? = nil, fallbackDirectory: String? = nil) -> Result<Void, LocalProcessError> {
+        startProcessWithForkpty(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory, fallbackDirectory: fallbackDirectory)
     }
 
     private func finishLaunchFailure(_ error: LocalProcessError, notify: Bool) {
@@ -685,10 +702,11 @@ public class LocalProcess {
         }
     }
 
-    private func startProcessWithForkpty(executable: String, args: [String], environment: [String]?, execName: String?, currentDirectory: String?, notifyLaunchFailure: Bool = false) -> Result<Void, LocalProcessError> {
+    private func startProcessWithForkpty(executable: String, args: [String], environment: [String]?, execName: String?, currentDirectory: String?, fallbackDirectory: String?, notifyLaunchFailure: Bool = false) -> Result<Void, LocalProcessError> {
         let admitted = session.withLock { state -> Bool in
             guard state.phase == .idle else { return false }
             state.phase = .starting
+            state.directory = nil
             return true
         }
         guard admitted else { return .failure(.alreadyRunning) }
@@ -710,11 +728,21 @@ public class LocalProcess {
             env = environment!
         }
 
+        let directory = currentDirectory.flatMap {
+            LaunchDirectoryReport(requested: $0, fallback: fallbackDirectory)
+        }
+        if currentDirectory != nil && directory == nil {
+            let error = LocalProcessError.forkFailed(errno)
+            finishLaunchFailure(error, notify: notifyLaunchFailure)
+            return .failure(error)
+        }
         guard let (shellPid, childfd) = PseudoTerminalHelpers.fork(
             andExec: executable,
             args: shellArgs,
             env: env,
             currentDirectory: currentDirectory,
+            fallbackDirectory: fallbackDirectory,
+            report: directory?.writer ?? -1,
             desiredWindowSize: &size
         ) else {
             let failure = errno
@@ -722,6 +750,7 @@ public class LocalProcess {
             return .failure(.forkFailed(failure))
         }
 
+        directory?.finishWriting()
         let writeFd = duplicateDescriptor(childfd)
         guard writeFd >= 0 else {
             let failure = errno
@@ -751,6 +780,7 @@ public class LocalProcess {
             state.terminationDuringStart = nil
             state.phase = termination == nil ? .running : .terminating
             state.shellPid = shellPid
+            state.directory = directory
             state.childfd = childfd
             state.writeChannel = writeChannel
             let reaper = LocalProcessChildReaper(pid: shellPid)
