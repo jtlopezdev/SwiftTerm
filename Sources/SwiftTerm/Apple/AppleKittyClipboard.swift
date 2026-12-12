@@ -131,49 +131,46 @@ extension TerminalView {
     /// can feed the terminal content that did not come from the pasteboard -
     /// a dropped file's path, for instance - without it being seen as typed
     /// input. The macOS host can add approval requirements and handle rejections
-    /// through the text paste approval hook. Without a hook rejection is retried
-    /// as before.
+    /// through the text paste approval hook. On macOS, accepted text joins the
+    /// view's input FIFO before the paste or its approval callback returns.
     @MainActor
     public func pasteText(_ text: String) {
         ensureCaretIsVisible()
-        let request = TerminalPasteRequest(text: text)
 #if os(macOS)
-        if let approval = textPasteApproval {
-            pasteTextRequiringApproval(text, request: request, approval: approval)
-            return
-        }
-#endif
+        pasteText(text, approval: textPasteApproval)
+#else
+        let request = TerminalPasteRequest(text: text)
         if withTerminal({ $0.paste(request) }) == .rejected {
             _ = withTerminal { $0.paste(request, allowUnsafe: true) }
         }
+#endif
     }
 
 #if os(macOS)
     @MainActor
-    private func pasteTextRequiringApproval(
-        _ text: String,
-        request: TerminalPasteRequest,
-        approval: TextPasteApproval
-    ) {
-        let requirements = approval.requirements(text)
-        let (sourceID, bracketed, result) = withTerminal { terminal in
+    private func pasteText(_ text: String, approval: TextPasteApproval?) {
+        let requirements = approval?.requirements(text) ?? (bracketed: false, unbracketed: false)
+        let (sourceID, bracketed, bytes) = withTerminal { terminal in
             let bracketed = terminal.bracketedPasteMode
             let requiresApproval = bracketed ? requirements.bracketed : requirements.unbracketed
-            let result: TerminalPasteResult = requiresApproval ? .rejected : terminal.paste(request)
-            return (ObjectIdentifier(terminal), bracketed, result)
+            let bytes = requiresApproval ? nil
+                : terminal.prepareTextPaste(text, allowUnsafe: approval == nil)
+            return (ObjectIdentifier(terminal), bracketed, bytes)
         }
-        guard result == .rejected else { return }
+        if let bytes { return inputSender.deliverPaste(bytes) }
+        guard let approval else { return }
 
         var awaitingDecision = true
         approval.confirm(text) { [weak self] approved in
             guard awaitingDecision else { return }
             awaitingDecision = false
             guard approved, let self else { return }
-            self.withTerminal { terminal in
+            let accepted = self.withTerminal { terminal -> [UInt8]? in
                 guard ObjectIdentifier(terminal) == sourceID,
-                      terminal.bracketedPasteMode == bracketed else { return }
-                _ = terminal.paste(request, allowUnsafe: true)
+                      terminal.bracketedPasteMode == bracketed else { return nil }
+                return terminal.prepareTextPaste(text, allowUnsafe: true)
             }
+            if let accepted { self.inputSender.deliverPaste(accepted) }
         }
     }
 #endif
