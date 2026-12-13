@@ -9977,7 +9977,8 @@ open class Terminal {
         getText(start: start, end: end, buffer: displayBuffer)
     }
 
-    func linkMatch(at location: LinkLookupLocation, mode: LinkLookupMode) -> LinkMatch?
+    func linkMatch(at location: LinkLookupLocation, mode: LinkLookupMode,
+                   includingClippedText: Bool = false) -> LinkMatch?
     {
         let buffer = displayBuffer
         guard let position = resolveLinkLocation(location, in: buffer) else {
@@ -9992,7 +9993,7 @@ open class Terminal {
         case .explicitOnly:
             return nil
         case .explicitAndImplicit:
-            return implicitLinkMatch(at: position, in: buffer)
+            return implicitLinkMatch(at: position, in: buffer, columnLimit: includingClippedText ? .max : cols)
         }
     }
 
@@ -10077,12 +10078,12 @@ open class Terminal {
         )
     }
 
-    private func implicitLinkMatch(at position: Position, in buffer: Buffer) -> LinkMatch?
+    private func implicitLinkMatch(at position: Position, in buffer: Buffer, columnLimit: Int) -> LinkMatch?
     {
 #if SWIFTTERM_EMBEDDED
         return nil
 #else
-        guard let lineMap = buildGhosttyImplicitLineMap(at: position, in: buffer) else {
+        guard let lineMap = buildGhosttyImplicitLineMap(at: position, in: buffer, columnLimit: columnLimit) else {
             return nil
         }
         guard let regex = Self.ghosttyImplicitLinkRegex else {
@@ -10407,7 +10408,8 @@ open class Terminal {
     /// are the cell that a wide character did not fit in (Ghostty's spacer
     /// head, with or without a background color), or cells that a resize
     /// without reflow added.
-    private func buildGhosttyImplicitLineMap(at position: Position, in buffer: Buffer) -> GhosttyImplicitLineMap?
+    private func buildGhosttyImplicitLineMap(at position: Position, in buffer: Buffer,
+                                              columnLimit: Int) -> GhosttyImplicitLineMap?
     {
         guard position.row >= 0 && position.row < buffer.lines.count else {
             return nil
@@ -10430,8 +10432,7 @@ open class Terminal {
         // not continue on the next row.
         let continues = { (row: Int) -> Bool in
             guard buffer.lines[row + 1].isScreenEdgeWrapped else { return false }
-            let line = buffer.lines[row]
-            return line.count <= self.cols || line.getTrimmedLength() <= self.cols
+            return !buffer.lines[row].hasTextBeyond(columnLimit)
         }
         var startRow = targetRow
         while startRow > 0 && continues(startRow - 1) {
@@ -10454,7 +10455,7 @@ open class Terminal {
 
         for row in startRow...endRow {
             let line = buffer.lines[row]
-            let limit = min(min(cols, line.count), line.getTrimmedLength())
+            let limit = min(columnLimit, line.getTrimmedLength())
             var col = 0
             while col < limit {
                 defer { col += 1 }

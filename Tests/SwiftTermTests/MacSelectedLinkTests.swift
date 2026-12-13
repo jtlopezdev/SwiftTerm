@@ -1,0 +1,350 @@
+#if os(macOS) && !SWIFTTERM_EMBEDDED
+import AppKit
+import Testing
+
+@testable import SwiftTerm
+
+@MainActor
+@Suite("Opening selected terminal links")
+struct MacSelectedLinkTests {
+    private final class Probe: LocalProcessTerminalView {
+        var requests: [TerminalLinkRequest] = []
+
+        override func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+            #expect(!source.terminal.terminalLock.isLockedByCurrentThread)
+            requests.append(request)
+        }
+    }
+
+    private func pane(_ text: String) -> Probe {
+        let view = Probe(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
+        view.feed(text: text)
+        return view
+    }
+
+    private func select(_ view: Probe, from start: Int, to end: Int, row: Int = 0) {
+        view.setSelectionRange(start: Position(col: start, row: 0), end: Position(col: end, row: row))
+    }
+
+    private func expectNoLink(_ view: Probe) {
+        #expect(!view.hasSelectedLink)
+        #expect(!view.openSelectedLink())
+        #expect(view.requests.isEmpty)
+    }
+
+    @Test(arguments: ["https://example.org/read", "./notes.md:4:2"])
+    func detectedLinkDoesNotNeedHoverOrThePasteboard(_ link: String) throws {
+        let view = pane("see \(link) now")
+        expectNoLink(view)
+        select(view, from: 10, to: 6)
+        let text = try #require(view.getSelection())
+        #expect(view.hasSelectedLink)
+        #expect(view.requests.isEmpty)
+        #expect(view.openSelectedLink())
+        let request = try #require(view.requests.first)
+        #expect(view.requests.count == 1)
+        #expect(request.link == link && !request.isExplicit && request.params.isEmpty)
+        #expect(view.getSelection() == text)
+    }
+
+    @Test func usesTheLinkBehindAnOsc8LabelAndRevalidatesTheSelection() throws {
+        let view = pane("\u{1b}]8;id=doc;https://example.org/a;b\u{7}界 guide\u{1b}]8;;\u{7} plain")
+        select(view, from: 0, to: 8)
+        #expect(view.hasSelectedLink)
+        select(view, from: 9, to: 14)
+        expectNoLink(view)
+        select(view, from: 3, to: 8)
+        #expect(view.openSelectedLink())
+        let request = try #require(view.requests.first)
+        #expect(request.link == "https://example.org/a;b")
+        #expect(request.isExplicit && request.params == ["id": "doc"])
+        view.requests.removeAll()
+        view.enableOsc8Hyperlinks = false
+        expectNoLink(view)
+    }
+
+    @Test(arguments: [
+        "no links in this line",
+        "https://one.org https://two.org",
+        "https://one.org\u{1b}[8m/secret\u{1b}[0m",
+        "https://one.org\u{1b}]8;;https://two.org\u{7}/other\u{1b}]8;;\u{7}",
+        "\u{1b}]8;;https://one.org\u{7}text\u{1b}]8;;\u{7} beyond",
+    ])
+    func rejectsPlainMixedAndConcealedSelections(_ line: String) throws {
+        let view = pane(line)
+        let text = try #require(view.visibleRowsText(0..<1).first)
+        select(view, from: 0, to: text.count)
+        expectNoLink(view)
+    }
+
+    @Test func neverUsesTheHiddenPartOfADetectedDestination() {
+        let view = pane("https://example.org\u{1b}[8m/hidden\u{1b}[0m")
+        select(view, from: 3, to: 9)
+        expectNoLink(view)
+    }
+
+    @Test func aDetectedDestinationCannotIncludeAnUnselectedExplicitSuffix() {
+        let view = pane("https://example.org\u{1b}]8;;https://two.org\u{7}/other\u{1b}]8;;\u{7}")
+        select(view, from: 3, to: 9)
+        expectNoLink(view)
+    }
+
+    @Test func aGapInAWrappedDestinationIsNotALink() {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let link = "https://example.org"
+        view.feed(text: String(repeating: " ", count: width - link.count) + link)
+        view.feed(text: String(repeating: "a", count: width) + "/last")
+        select(view, from: width - 3, to: 3, row: 2)
+        #expect(view.hasSelectedLink)
+        view.feed(text: "\u{1b}[2;1H\u{1b}[\(width)X")
+        select(view, from: width - 3, to: 3, row: 2)
+        expectNoLink(view)
+    }
+
+    private func resizedAlternateScreen(_ text: String, from: Int, to: Int) -> Probe {
+        let view = pane("")
+        view.resize(cols: from, rows: 5)
+        view.feed(text: "\u{1b}[?1049h" + text)
+        view.resize(cols: to, rows: 5)
+        return view
+    }
+
+    @Test(arguments: [0, 3])
+    func narrowingCannotJoinLabelsAcrossClippedText(end: Int) {
+        func label(_ id: String, _ text: String) -> String {
+            "\u{1b}]8;;https://example.org/\(id)\u{7}\(text)\u{1b}]8;;\u{7}"
+        }
+        let text = label("a", "123456789abc") + label("b", "defghijk") + label("a", "lmno")
+        let view = resizedAlternateScreen(text, from: 20, to: 12)
+        select(view, from: 8, to: end, row: 1)
+        expectNoLink(view)
+        select(view, from: 8, to: 11)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org/a"])
+    }
+
+    @Test(arguments: [19, 20])
+    func narrowingCannotTurnAPrefixIntoADifferentDestination(width: Int) throws {
+        let view = resizedAlternateScreen("https://example.org.test/file.txt", from: 40, to: width)
+        try #require(view.findNext("example"))
+        expectNoLink(view)
+    }
+
+    @Test func aSuffixAfterACutRowIsNotAStandalonePath() {
+        let view = resizedAlternateScreen("https://example.org/./notes.md", from: 20, to: 18)
+        view.setSelectionRange(start: Position(col: 2, row: 1), end: Position(col: 7, row: 1))
+        expectNoLink(view)
+    }
+
+    @Test(arguments: [("/tmp/new file.txt", 40, 9, 0), ("/tmp/abcdefghijklm dir/file.txt", 18, 16, 1)])
+    func aSpaceInsideAClippedPathDoesNotSplitIt(path: String, width: Int, narrow: Int, row: Int) throws {
+        let view = resizedAlternateScreen(path, from: width, to: width)
+        let start = Position(col: 2, row: row)
+        let end = Position(col: 5, row: row)
+        view.setSelectionRange(start: start, end: end)
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == [path])
+        view.requests.removeAll()
+        view.resize(cols: narrow, rows: 5)
+        view.setSelectionRange(start: start, end: end)
+        expectNoLink(view)
+    }
+
+    @Test func aVisibleSpaceSeparatesALinkFromClippedText() {
+        let view = resizedAlternateScreen("https://example.org more clipped text", from: 40, to: 22)
+        select(view, from: 8, to: 15)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org"])
+    }
+
+    @Test(arguments: [false, true])
+    func wideningPreservesLinksAcrossEmptyPadding(explicit: Bool) throws {
+        let url = "https://example.org/something"
+        let text = explicit ? "\u{1b}]8;;\(url)\u{7}\(url)\u{1b}]8;;\u{7}" : url
+        let view = resizedAlternateScreen(text, from: 20, to: 32)
+        select(view, from: 8, to: 3, row: 1)
+        try #require(view.getSelection() == "example.org/som")
+        #expect(view.hasSelectedLink)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [url])
+    }
+
+    @Test func aHardBreakSeparatesLabelsWithTheSameTarget() {
+        let view = pane("\u{1b}]8;id=doc;https://example.org\u{7}text\r\nnext\u{1b}]8;;\u{7}")
+        select(view, from: 0, to: 3, row: 1)
+        expectNoLink(view)
+    }
+
+    // "2063/" puts the two OSC 8 payloads in the same link cache slot.
+    @Test(arguments: ["", "2063/"])
+    func differentUrlBytesSeparateLabelsEvenIfTheyLookTheSame(path: String) throws {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let targets = ["https://example.org/\(path)\u{e9}", "https://example.org/\(path)e\u{301}"]
+        let labels = targets.map { "\u{1b}]8;id=x;\($0)\u{7}link\u{1b}]8;;\u{7}" }
+        view.feed(text: String(repeating: " ", count: width - 4) + labels.joined())
+        for (row, target) in targets.enumerated() {
+            let start = row == 0 ? width - 4 : 0
+            view.setSelectionRange(start: Position(col: start, row: row),
+                                   end: Position(col: start + 2, row: row))
+            try #require(view.openSelectedLink())
+            let request = try #require(view.requests.last)
+            #expect(request.link.utf8.elementsEqual(target.utf8))
+        }
+        view.requests.removeAll()
+        select(view, from: width - 3, to: 3, row: 1)
+        expectNoLink(view)
+    }
+
+    @Test func labelsWithDifferentParametersAreNotOneLink() {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let first = "\u{1b}]8;id=one;https://example.org\u{7}part\u{1b}]8;;\u{7}"
+        let next = "\u{1b}]8;id=two;https://example.org\u{7}more\u{1b}]8;;\u{7}"
+        view.feed(text: String(repeating: " ", count: width - 4) + first + next)
+        select(view, from: width - 3, to: 3, row: 1)
+        expectNoLink(view)
+    }
+
+    @Test func aSplitGraphemeBeforeTheLinkCannotHideItsLastCell() {
+        // A cursor move can put two parts of one Character into different columns.
+        let view = pane("\u{d4e}\u{1b}[1;2Hq https://example.org\u{1b}[8mx\u{1b}[0m")
+        select(view, from: 5, to: 10)
+        expectNoLink(view)
+    }
+
+    @Test func blockSelectionIsNotALink() {
+        let view = pane("https://example.org")
+        view.withTerminal { _ in
+            view.selection.startBlockSelection(bufferPosition: Position(col: 0, row: 0))
+            view.selection.dragExtend(bufferPosition: Position(col: 8, row: 0))
+        }
+        expectNoLink(view)
+    }
+
+    @Test func findDoesNotSelectTheAdjacentLinkAfterASplitGrapheme() throws {
+        let view = pane("\u{d4e}\u{1b}[1;2Hq "
+            + "\u{1b}]8;;https://one.org\u{7}A\u{1b}]8;;\u{7}"
+            + "\u{1b}]8;;https://two.org\u{7}B\u{1b}]8;;\u{7}")
+        try #require(view.findNext("B"))
+        #expect(view.getSelection() == "B")
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://two.org"])
+    }
+
+    @Test(arguments: ["界界guide", "a界guide"])
+    func findOpensAWideLabelAcrossTheRightEdge(_ label: String) throws {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        view.feed(text: String(repeating: " ", count: width - 2)
+            + "\u{1b}]8;;https://example.org/guide\u{7}\(label)\u{1b}]8;;\u{7}")
+        try #require(view.findNext(label))
+        #expect(view.getSelection() == label)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org/guide"])
+    }
+
+    @Test func aRedrawCannotActivateAnEarlierDestination() {
+        let view = pane("https://example.org/old")
+        select(view, from: 4, to: 12)
+        #expect(view.hasSelectedLink)
+        view.feed(text: "\r\u{1b}[2Kplain text")
+        expectNoLink(view)
+    }
+
+    @Test(arguments: [true, false])
+    func aPrefixBeforeAWideWrapCanOpenTheLink(explicit: Bool) throws {
+        let view = pane("")
+        let prefix = explicit ? "ab" : "https://example.org/"
+        let target = explicit ? "https://example.org/" : prefix + "界tail"
+        let text = prefix + "界tail"
+        let label = explicit ? "\u{1b}]8;;\(target)\u{7}\(text)\u{1b}]8;;\u{7}" : text
+        let start = view.terminalDimensions.cols - prefix.count - 1
+        view.feed(text: String(repeating: " ", count: start) + label)
+        try #require(view.findNext(prefix))
+        #expect(view.getSelection() == prefix)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [target])
+        select(view, from: start, to: 0, row: 1)
+        try #require(view.getSelection() == prefix)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [target, target])
+    }
+
+    @Test func aRealSpaceBeforeAWideGlyphDoesNotJoinLabels() {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let code = "\u{1b}]8;id=guide;https://example.org\u{7}"
+        let close = "\u{1b}]8;;\u{7}"
+        view.feed(text: String(repeating: " ", count: width - 3) + code + "ab" + close + " ")
+        view.feed(text: code + "界tail" + close)
+        select(view, from: width - 3, to: 4, row: 1)
+        expectNoLink(view)
+    }
+
+    @Test func aConcealedExplicitLabelIsNotAVisibleLink() {
+        let view = pane("\u{1b}]8;;https://example.org\u{7}\u{1b}[8mhidden\u{1b}[0m\u{1b}]8;;\u{7}")
+        select(view, from: 1, to: 5)
+        expectNoLink(view)
+    }
+
+    @Test(arguments: [false, true])
+    func wideCharactersCanWrapWithinALink(explicit: Bool) throws {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let prefix = "https://example.org/"
+        let link = prefix + "界tail"
+        let payload = explicit ? "\u{1b}]8;id=guide;\(link)\u{7}ab界tail\u{1b}]8;;\u{7}" : link
+        let start = width - 1 - (explicit ? 2 : prefix.count)
+        view.feed(text: String(repeating: " ", count: start) + payload)
+        select(view, from: start, to: 4, row: 1)
+        #expect(view.hasSelectedLink)
+        #expect(view.openSelectedLink())
+        let request = try #require(view.requests.first)
+        #expect(request.link == link && request.isExplicit == explicit)
+    }
+
+    @Test(arguments: [false, true])
+    func aSelectionEndingAtTheNextRowStartOnlySelectsTheWrappedPrefix(explicit: Bool) throws {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let link = "https://example.org/guide"
+        let payload = explicit ? "\u{1b}]8;id=guide;\(link)\u{7}open-guide\u{1b}]8;;\u{7}" : link
+        view.feed(text: String(repeating: " ", count: width - 5) + payload)
+        let start = Position(col: width - 3, row: 0)
+        let end = Position(col: 0, row: 1)
+        for (first, last) in [(start, end), (end, start)] {
+            view.setSelectionRange(start: first, end: last)
+            try #require(view.getSelection() == (explicit ? "en-" : "tps"))
+            #expect(view.hasSelectedLink)
+            #expect(view.openSelectedLink())
+            #expect(view.requests.last?.link == link)
+        }
+        #expect(view.requests.count == 2)
+    }
+
+    @Test func aSelectionIncludingAHardBreakIsNotALink() {
+        let view = pane("")
+        let link = "https://example.org/"
+        let start = view.terminalDimensions.cols - link.count
+        view.feed(text: String(repeating: " ", count: start) + link + "\r\nother")
+        select(view, from: start, to: 0, row: 1)
+        expectNoLink(view)
+    }
+
+    @Test(arguments: [false, true])
+    func oneLinkCanWrapAcrossRows(explicit: Bool) throws {
+        let view = pane("")
+        let width = view.terminalDimensions.cols
+        let link = "https://example.org/guide"
+        let payload = explicit ? "\u{1b}]8;id=guide;\(link)\u{7}open guide\u{1b}]8;;\u{7}" : link
+        view.feed(text: String(repeating: " ", count: width - 5) + payload)
+        select(view, from: width - 3, to: 3, row: 1)
+        #expect(view.hasSelectedLink)
+        #expect(view.openSelectedLink())
+        let request = try #require(view.requests.first)
+        #expect(request.link == link && request.isExplicit == explicit)
+    }
+}
+#endif

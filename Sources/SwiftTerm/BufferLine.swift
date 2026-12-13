@@ -1064,6 +1064,11 @@ public final class BufferLine: CustomDebugStringConvertible {
         return 0
     }
 
+    /// A resize without reflow can retain text past the visible right edge.
+    func hasTextBeyond(_ columns: Int) -> Bool {
+        count > columns && getTrimmedLength() > columns
+    }
+
     /// The trimmed length of the first `limit` cells. Reflow uses it while a
     /// row can still have old cells after the new width.
     func getTrimmedLength (limit: Int) -> Int

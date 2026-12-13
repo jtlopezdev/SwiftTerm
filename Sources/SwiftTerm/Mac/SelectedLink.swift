@@ -1,0 +1,104 @@
+#if os(macOS) && !SWIFTTERM_EMBEDDED
+import AppKit
+
+extension TerminalView {
+    /// True when a stream selection lies inside one visible OSC 8 label or detected link.
+    /// This checks the cells, without asking the delegate to open anything.
+    public var hasSelectedLink: Bool { selectedLink() != nil }
+
+    /// Request the link under the current selection without needing to hover.
+    /// Returns true when the selection identified a link. The delegate and the
+    /// normal link policy still decide whether to open the destination.
+    @discardableResult
+    public func openSelectedLink() -> Bool {
+        guard let target = selectedLink() else { return false }
+        activateLink(target.link, params: target.params, isExplicit: target.isExplicit)
+        return true
+    }
+
+    private func selectedLink() -> (link: String, params: [String: String], isExplicit: Bool)? {
+        withTerminal { terminal in
+            guard let selection, selection.active, !selection.isBlock else { return nil }
+            let first = min(selection.start.row, selection.end.row)
+            let last = max(selection.start.row, selection.end.row)
+            let lines = terminal.displayBuffer.lines
+            guard first >= 0, last < lines.count,
+                  (first..<last).allSatisfy({ row in
+                      lines[row + 1].isScreenEdgeWrapped && !lines[row].hasTextBeyond(terminal.cols)
+                  }),
+                  let columns = selection.selectedColumnsRange(row: first, cols: terminal.cols)
+            else { return nil }
+            // An exclusive end at column zero covers no cells on that row.
+            let endsAtWrap = last > first
+                && selection.selectedColumnsRange(row: last, cols: terminal.cols) == nil
+            let rows = first...(endsAtWrap ? last - 1 : last)
+            let hit = Position(col: columns.lowerBound, row: first)
+            // Detect against retained text, then reject any match that extends
+            // off screen. A clipped path or URL can name a different resource.
+            guard let match = terminal.linkMatch(at: .buffer(hit), mode: .explicitAndImplicit,
+                                                includingClippedText: true)
+            else { return nil }
+            if match.isExplicit {
+                guard let payload = payloadStringLocked(at: hit),
+                      selectsLabelLocked(payload, rows: rows) else { return nil }
+            } else {
+                guard selectsDetectedLinkLocked(match, rows: rows) else { return nil }
+            }
+            return resolvedLinkLocked(match: match, at: hit)
+        }
+    }
+
+    // An explicit label has one match per physical row. Require the same
+    // OSC 8 payload (including parameters) across each boundary.
+    private func selectsLabelLocked(_ payload: String, rows: ClosedRange<Int>) -> Bool {
+        terminal.terminalLock.preconditionLocked()
+        return rows.allSatisfy { row in
+            let line = terminal.displayBuffer.lines[row]
+            guard let columns = linkColumnsLocked(row: row) else { return false }
+            let hit = Position(col: columns.lowerBound, row: row)
+            // Canonically equivalent Unicode paths can address different resources.
+            guard let label = payloadStringLocked(at: hit), label.utf8.elementsEqual(payload.utf8),
+                  let match = terminal.linkMatch(at: .buffer(hit), mode: .explicitOnly),
+                  columns.clamped(to: match.range) == columns else { return false }
+            return columns.allSatisfy { !line.packedAttribute(at: $0).style.contains(.invisible) }
+        }
+    }
+
+    // Resolve a wrapped URL or path only once. Check the whole destination,
+    // including any unselected suffix, for concealed text or embedded links.
+    private func selectsDetectedLinkLocked(_ match: Terminal.LinkMatch, rows: ClosedRange<Int>) -> Bool {
+        terminal.terminalLock.preconditionLocked()
+        guard let start = match.rowRanges.first?.row, let end = match.rowRanges.last?.row,
+              match.rowRanges.count == end - start + 1,
+              start <= rows.lowerBound, end >= rows.upperBound else { return false }
+        return match.rowRanges.allSatisfy { part in
+            let line = terminal.displayBuffer.lines[part.row]
+            guard part.range.upperBound <= min(line.count, terminal.cols) else { return false }
+            if rows.contains(part.row) {
+                guard let columns = linkColumnsLocked(row: part.row),
+                      columns.clamped(to: part.range) == columns else { return false }
+            }
+            return part.range.allSatisfy {
+                !line.packedCell(at: $0).hasPayload && !line.packedAttribute(at: $0).style.contains(.invisible)
+            }
+        }
+    }
+
+
+    // A wide glyph can leave a spacer before a wrap. Widening without
+    // reflow adds more padding. Typed spaces and wide tails are text.
+    private func linkColumnsLocked(row: Int) -> Range<Int>? {
+        terminal.terminalLock.preconditionLocked()
+        let line = terminal.displayBuffer.lines[row]
+        guard let columns = selectedColumnsRange(row: row, cols: terminal.cols),
+              columns.upperBound <= line.count else { return nil }
+        guard row + 1 < terminal.displayBuffer.lines.count, columns.upperBound == terminal.cols,
+              terminal.displayBuffer.lines[row + 1].isScreenEdgeWrapped else { return columns }
+        let end = min(columns.upperBound, line.getTrimmedLength())
+        guard end > columns.lowerBound, (end..<columns.upperBound).allSatisfy({
+            !line.packedCell(at: $0).hasPayload && !line.packedAttribute(at: $0).style.contains(.invisible)
+        }) else { return nil }
+        return columns.lowerBound..<end
+    }
+}
+#endif
