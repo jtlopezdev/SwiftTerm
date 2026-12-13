@@ -616,11 +616,15 @@ open class Terminal {
         }
     }
 
-    private func repairWideCellsForColumnRestrictedShift (row: Int)
-    {
-        let line = buffer.lines [row]
-        line.repairWideSeam(at: buffer.marginLeft)
-        line.repairWideSeam(at: buffer.marginRight + 1)
+    private func prepareForColumnShift(top: Int, bottom: Int) {
+        guard top <= bottom else { return }
+        for row in top...bottom {
+            if buffer.marginLeft == 0 { buffer.separateRows(before: row) }
+            if buffer.marginRight == cols - 1 { buffer.separateRows(before: row + 1) }
+            let line = buffer.lines[row]
+            line.repairWideSeam(at: buffer.marginLeft)
+            line.repairWideSeam(at: buffer.marginRight + 1)
+        }
     }
 
     // The current buffers
@@ -5178,9 +5182,7 @@ open class Terminal {
                 // so using the region's full height here walks past the last
                 // line of the buffer.
                 let rowCount = buffer.scrollBottom-buffer.y
-                for i in 0...rowCount {
-                    repairWideCellsForColumnRestrictedShift(row: row + i)
-                }
+                prepareForColumnShift(top: row, bottom: row + rowCount)
                 for _ in 0..<p {
 #if DEBUG
                     testingInsertLineIterations &+= 1
@@ -7839,9 +7841,7 @@ open class Terminal {
 
             let columnCount = buffer.marginRight-buffer.marginLeft+1
             let rowCount = buffer.scrollBottom-buffer.scrollTop
-            for i in 0...rowCount {
-                repairWideCellsForColumnRestrictedShift(row: row + i)
-            }
+            prepareForColumnShift(top: row, bottom: row + rowCount)
             for _ in 0..<p {
                 for i in (0..<rowCount).reversed() {
                     let src = buffer.lines [row+i]
@@ -7912,9 +7912,7 @@ open class Terminal {
 
             let columnCount = buffer.marginRight-buffer.marginLeft+1
             let rowCount = buffer.scrollBottom-buffer.scrollTop
-            for i in 0...rowCount {
-                repairWideCellsForColumnRestrictedShift(row: row + i)
-            }
+            prepareForColumnShift(top: row, bottom: row + rowCount)
             for _ in 0..<p {
                 for i in 0..<(rowCount) {
                     let src = buffer.lines [row+i+1]
@@ -8027,9 +8025,7 @@ open class Terminal {
                 // Rows between the cursor and the bottom of the scroll region;
                 // see the matching comment in cmdInsertLines.
                 let rowCount = buffer.scrollBottom-buffer.y
-                for i in 0...rowCount {
-                    repairWideCellsForColumnRestrictedShift(row: row + i)
-                }
+                prepareForColumnShift(top: row, bottom: row + rowCount)
                 for _ in 0..<p {
                     for i in 0..<(rowCount) {
                         let src = buffer.lines [row+i+1]
@@ -8900,6 +8896,7 @@ open class Terminal {
         let hasNarrowMargins = marginMode && (bMarginLeft > 0 || bMarginRight < _cols - 1)
         if hasNarrowMargins {
             kittyInPlaceScroll = true
+            prepareForColumnShift(top: topRow, bottom: bottomRow)
             let scrollRegionHeight = bottomRow - topRow + 1
             let columnCount = bMarginRight - bMarginLeft + 1
             // Shift content up within the margin columns only.
@@ -9760,6 +9757,7 @@ open class Terminal {
 
                 if !scrollsWholeRows {
                     // Do in-place reverse scrolling within margin columns only
+                    prepareForColumnShift(top: topRow, bottom: bottomRow)
                     let scrollRegionHeight = bottomRow - topRow + 1
                     let columnCount = buffer.marginRight - buffer.marginLeft + 1
                     let eraseBlank = currentEraseBlankCell
@@ -10531,8 +10529,7 @@ open class Terminal {
             guard includingClippedText, row > 0, row < buffer.lines.count else { return false }
             let next = buffer.lines[row]
             guard next.wrapCause == .soft, next.getTrimmedLength() > 0 else { return false }
-            let length = sourceLine(row - 1).getTrimmedLength()
-            return length >= cols || (length == cols - 1 && next.getWidth(index: 0) == 2)
+            return next.followsFullRow(sourceLine(row - 1), columns: cols)
         }
         let firstLine = buffer.lines[startRow]
         var missingPrefix = firstLine.wrapCause == .lostPrefix || (includingClippedText && firstLine.isWrapped &&

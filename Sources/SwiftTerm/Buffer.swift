@@ -1362,15 +1362,12 @@ public final class Buffer {
         guard row >= 0, row < lines.count else { return }
         let next = lines[row]
         guard next.isWrapped else { return }
-        guard next.isScreenEdgeWrapped && next.hasContinuationText else {
+        let previous = row > 0 ? lines[row - 1] : nil
+        guard next.couldContinueLink(after: previous, columns: cols) else {
             next.isWrapped = false
             return
         }
-        // At row zero, scrollback already discarded the predecessor.
-        if row > 0 {
-            let previous = lines[row - 1]
-            previous.recordTruncation(at: previous.count)
-        }
+        if let previous { previous.recordTruncation(at: previous.count) }
         next.wrapCause = .lostPrefix
     }
 

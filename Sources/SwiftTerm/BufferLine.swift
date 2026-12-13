@@ -290,6 +290,18 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     var hasContinuationText: Bool { !truncatedAfter.isEmpty || getTrimmedLength() > 0 }
 
+    func couldContinueLink(after previous: BufferLine?, columns: Int) -> Bool {
+        guard hasContinuationText else { return false }
+        guard let previous else { return true }
+        return isScreenEdgeWrapped || !previous.truncatedAfter.isEmpty
+            || followsFullRow(previous, columns: columns)
+    }
+
+    func followsFullRow(_ previous: BufferLine, columns: Int) -> Bool {
+        let length = previous.getTrimmedLength()
+        return length >= columns || (length == columns - 1 && getWidth(index: 0) == 2)
+    }
+
     /// Record the cut on the last retained glyph. Link lookup and reflow
     /// both skip trailing empty columns, including gaps left by cursor motion.
     func recordTruncation(at width: Int) {
@@ -1175,10 +1187,15 @@ public final class BufferLine: CustomDebugStringConvertible {
         // mark's row is wherever its cells went: this moves marks, it never
         // authors them. Marks outside the copied range stay where they are.
         let source = srcCol..<(srcCol + len)
+        let carriesPrefix = srcCol == 0 && src.wrapCause == .lostPrefix
         if !src.truncatedAfter.isEmpty || !truncatedAfter.isEmpty {
             let cuts = src.truncatedAfter.filter(source.contains)
             eraseCuts(in: dstCol..<(dstCol + len))
             for cut in cuts { truncatedAfter.insert(dstCol + cut - srcCol) }
+        }
+        if dstCol == 0 && len > 0 {
+            if carriesPrefix { wrapCause = .lostPrefix }
+            else if wrapCause == .lostPrefix { wrapCause = .none }
         }
         moveSemanticCommandCompletions(from: src, columns: source, to: dstCol)
         let moved = src.semanticMarks.filter { $0.column >= srcCol && $0.column < srcCol + len }

@@ -2,6 +2,19 @@ import Testing
 @testable import SwiftTerm
 
 extension LinkLookupTests {
+    @Test(arguments: ["\u{1b}[M", "\u{1b}[L"])
+    func movingARowAfterNarrowingDoesNotLoseItsClippedPrefix(command: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 20, rows: 3))
+        terminal.feed(text: "https://example.orgx/etc/hosts")
+        terminal.resize(cols: 19, rows: 3)
+        try #require(destination(in: terminal, column: 1, row: 1) == nil)
+        let delete = command == "\u{1b}[M"
+        terminal.feed(text: (delete ? "\u{1b}[1;1H" : "\u{1b}[2;1H") + command)
+        let row = delete ? 0 : 2
+        try #require(terminal.getText(start: Position(col: 0, row: row), end: Position(col: 10, row: row)) == "/etc/hosts")
+        #expect(destination(in: terminal, column: 1, row: row) == nil)
+    }
+
     @Test(arguments: ["\u{1b}[T", "\u{1b}[1;1H\u{1b}[L", "\u{1b}[1;1H\u{1b}M"])
     func insertingAboveAnOrphanedPathDoesNotGiveItANewBeginning(command: String) throws {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3, scrollback: 0))
@@ -19,7 +32,7 @@ extension LinkLookupTests {
     }
 
     @Test(arguments: ["\u{1b}[S", "\u{1b}[T", "\u{1b}[3;1H\n", "\u{1b}[2;1H\u{1b}[M",
-                      "\u{1b}[2;1H\u{1b}[L", "\u{1b}[2;1H\u{1b}M"], ["", "\u{1b}[?69h"])
+                      "\u{1b}[2;1H\u{1b}[L", "\u{1b}[2;1H\u{1b}M"], ["", "\u{1b}[?69h", "\u{1b}[?69h\u{1b}[1;17s"])
     func aMovedSuffixCannotShortenTheHost(command: String, margins: String) throws {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
         let url = "https://example.org.test/file"
@@ -69,7 +82,7 @@ extension LinkLookupTests {
         #expect(destination(in: terminal) == first)
     }
 
-    @Test(arguments: ["\u{1b}[S", "\u{1b}[3;1H\n", "\u{1b}[2;1H\u{1b}[M"], ["", "\u{1b}[?69h"])
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[3;1H\n", "\u{1b}[2;1H\u{1b}[M"], ["", "\u{1b}[?69h", "\u{1b}[?69h\u{1b}[1;17s"])
     func aMovedPathCannotBorrowAnotherURL(command: String, margins: String) {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
         terminal.feed(text: "https://a.io\r\nhttps://example.org/etc/hosts")
@@ -80,7 +93,7 @@ extension LinkLookupTests {
         #expect(terminal.link(at: header, mode: .explicitAndImplicit) == "https://a.io")
     }
 
-    @Test(arguments: ["\u{1b}[S", "\u{1b}[1;1H\u{1b}[M"], ["", "\u{1b}[?69h"])
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[1;1H\u{1b}[M"], ["", "\u{1b}[?69h", "\u{1b}[?69h\u{1b}[1;17s"])
     func aLostURLPrefixCannotLeaveAFileLink(command: String, margins: String) {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
         terminal.feed(text: "\u{1b}[?1049hhttps://example.org/etc/hosts" + margins + command)
