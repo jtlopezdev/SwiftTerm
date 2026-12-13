@@ -176,6 +176,33 @@ struct MacSelectedLinkTests {
         }
     }
 
+    @Test func aParenthesizedLinkRemainsIndependentOfALostPrefix() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 2)
+        view.changeScrollback(1)
+        view.render("https://example.org (https://ok.org)")
+        view.setSelectionRange(start: Position(col: 10, row: 1), end: Position(col: 12, row: 1))
+        try #require(view.getSelection() == "ok")
+        try #require(view.openSelectedLink())
+        view.render("\r\nnext\r\nlast")
+        view.scrollTo(row: 0)
+        view.frameTick()
+        try #require(view.getSelection() == "ok")
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://ok.org", "https://ok.org"])
+    }
+
+    @Test(arguments: ["", "$ \u{1b}]133;B\u{7}"])
+    func aLinkIncludesTheWholeTextOfEachCell(prompt: String) throws {
+        let cluster = "\u{A98F}\u{A9C0}\u{A994}\u{A9B8}"
+        let url = "https://example.org/" + cluster + "/file"
+        let view = pane(prompt + url)
+        try #require(view.findNext("example"))
+        #expect(view.openSelectedLink())
+        let target = try #require(view.requests.first)
+        #expect(target.link.utf8.elementsEqual(url.utf8))
+    }
+
     @Test func aDisappearingPrefixCannotTurnTheVisibleLinkIntoAFilePath() throws {
         let view = pane("")
         view.resize(cols: 19, rows: 5)
@@ -286,6 +313,25 @@ struct MacSelectedLinkTests {
                 #expect(view.requests.map(\.link) == [url])
             }
         }
+    }
+
+    @Test func narrowingACursorParagraphCannotTurnOneUrlIntoTwoNewDestinations() throws {
+        let view = pane("")
+        view.resize(cols: 24, rows: 5)
+        view.render("https://example.org.test/other/file")
+        select(view, from: 8, to: 15)
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == ["https://example.org.test/other/file"])
+        view.requests.removeAll()
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+        view.requests.removeAll()
+        view.setSelectionRange(start: Position(col: 1, row: 1), end: Position(col: 6, row: 1))
+        try #require(view.getSelection() == "other")
+        expectNoLink(view)
     }
 
     @Test func aShortLinkBeforeACutAndAReplacementAfterItRemainUsable() throws {

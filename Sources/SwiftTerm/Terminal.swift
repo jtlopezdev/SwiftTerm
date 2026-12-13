@@ -10111,14 +10111,7 @@ open class Terminal {
 #if DEBUG
             testingImplicitLinkCandidates &+= 1
 #endif
-            // A discarded URL can leave a path starting after '?' or '#',
-            // even on a later row. A space followed by a fresh scheme or
-            // rooted path separates it from any lost URL or filename.
-            if includingClippedText && lineMap.missingPrefix {
-                guard lineMap.text[..<textRange.lowerBound].unicodeScalars.last == " ",
-                      Self.ghosttyImplicitDirectPrefixRegex?.firstMatch(
-                        in: lineMap.text, options: .anchored, range: match.range) != nil else { return nil }
-            }
+            if includingClippedText && !lineMap.hasBoundaries(for: textRange) { return nil }
             let matchStart = lineMap.text.textInputValidUTF16Offset(match.range.lowerBound, rounding: .backward)
             var offset = 0
             var rowRanges: [LinkMatch.RowRange] = []
@@ -10193,6 +10186,22 @@ open class Terminal {
         let cells: [GhosttyImplicitCellRef]
         let targetIndex: Int
         let missingPrefix: Bool
+        let missingSuffix: Bool
+
+        /// Only accept a new, delimited destination after a lost prefix.
+        /// A discarded URL can leave a path after '?' or '#' on a later
+        /// row. A cut after a match can also hide the rest of its name.
+        func hasBoundaries(for match: Range<String.Index>) -> Bool {
+            if missingSuffix {
+                guard let next = text[match.upperBound...].unicodeScalars.first,
+                      " \"')]>".unicodeScalars.contains(next) else { return false }
+            }
+            guard missingPrefix else { return true }
+            guard let previous = text[..<match.lowerBound].unicodeScalars.last,
+                  " \"'([<".unicodeScalars.contains(previous) else { return false }
+            return Terminal.ghosttyImplicitDirectPrefixRegex?.firstMatch(
+                in: text, options: .anchored, range: NSRange(match, in: text)) != nil
+        }
     }
 
     private static let ghosttyImplicitURLSchemes = #"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:"#
@@ -10429,6 +10438,11 @@ open class Terminal {
         func sourceLine(_ row: Int) -> BufferLine {
             includingClippedText ? buffer.retainedLine(at: row) : buffer.lines[row]
         }
+        // A single terminal glyph can span multiple Swift Characters.
+        func cellText(_ cell: PackedCellView) -> String {
+            let text = cell.getText()
+            return text == "\u{0}" ? " " : text
+        }
         let targetRow = position.row
         let targetLine = buffer.lines[targetRow]
         let targetRawLimit = min(cols, targetLine.count)
@@ -10477,10 +10491,7 @@ open class Terminal {
                     continue
                 }
                 let cell = line.packedView(at: col)
-                var character = cell.getCharacter()
-                if character == "\u{0}" {
-                    character = " "
-                }
+                let value = cellText(cell)
                 let role = Self.implicitLinkRole(line.packedCell(at: col))
                 if let first = roles.first, first != role {
                     hasOneRole = false
@@ -10488,14 +10499,14 @@ open class Terminal {
                 if row == targetRow && col == targetCol {
                     targetIndex = cells.count
                 }
-                text.append(character)
+                text.append(value)
                 roles.append(role)
                 cells.append(
                     GhosttyImplicitCellRef(
                         row: row,
                         col: col,
                         width: max(1, Int(cell.width)),
-                        utf16Count: character.utf16.count
+                        utf16Count: value.utf16.count
                     )
                 )
             }
@@ -10506,7 +10517,12 @@ open class Terminal {
             return nil
         }
 
-        var missingPrefix = startRow == 0 && buffer.lines[0].isScreenEdgeWrapped
+        // Narrowing a wrapped cursor paragraph discards columns between
+        // rows. Such a seam stays wrapped, but is no longer a screen edge.
+        var missingPrefix = buffer.lines[startRow].isWrapped &&
+            (startRow == 0 || buffer.lines[startRow - 1].getTrimmedLength() > 0)
+        var missingSuffix = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
+            buffer.lines[endRow + 1].getTrimmedLength() > 0
         if !hasOneRole {
             // Keep only the cells around the target that have its role.
             let role = roles[targetIndex]
@@ -10519,6 +10535,7 @@ open class Terminal {
                 end += 1
             }
             if first > 0 { missingPrefix = false }
+            if end < cells.count { missingSuffix = false }
             cells = Array(cells[first..<end])
             targetIndex -= first
             // Read the characters again. An offset into `text` is not a
@@ -10526,8 +10543,7 @@ open class Terminal {
             // it.
             text = ""
             for cell in cells {
-                let character = sourceLine(cell.row).packedView(at: cell.col).getCharacter()
-                text.append(character == "\u{0}" ? " " : character)
+                text.append(cellText(sourceLine(cell.row).packedView(at: cell.col)))
             }
         }
 
@@ -10535,7 +10551,8 @@ open class Terminal {
             text: text,
             cells: cells,
             targetIndex: targetIndex,
-            missingPrefix: missingPrefix
+            missingPrefix: missingPrefix,
+            missingSuffix: missingSuffix
         )
     }
 
