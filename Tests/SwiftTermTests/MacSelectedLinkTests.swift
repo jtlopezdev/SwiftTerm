@@ -176,20 +176,21 @@ struct MacSelectedLinkTests {
         }
     }
 
-    @Test func aParenthesizedLinkRemainsIndependentOfALostPrefix() throws {
+    @Test(arguments: ["https://ok.org", "src/file.swift"])
+    func aParenthesizedLinkRemainsIndependentOfALostPrefix(link: String) throws {
         let view = pane("")
         view.resize(cols: 19, rows: 2)
         view.changeScrollback(1)
-        view.render("https://example.org (https://ok.org)")
-        view.setSelectionRange(start: Position(col: 10, row: 1), end: Position(col: 12, row: 1))
-        try #require(view.getSelection() == "ok")
+        view.render("https://example.org (\(link))")
+        view.setSelectionRange(start: Position(col: 6, row: 1), end: Position(col: 10, row: 1))
+        let selected = try #require(view.getSelection())
         try #require(view.openSelectedLink())
         view.render("\r\nnext\r\nlast")
         view.scrollTo(row: 0)
         view.frameTick()
-        try #require(view.getSelection() == "ok")
+        try #require(view.getSelection() == selected)
         #expect(view.openSelectedLink())
-        #expect(view.requests.map(\.link) == ["https://ok.org", "https://ok.org"])
+        #expect(view.requests.map(\.link) == [link, link])
     }
 
     @Test(arguments: ["", "$ \u{1b}]133;B\u{7}"])
@@ -332,6 +333,49 @@ struct MacSelectedLinkTests {
         view.setSelectionRange(start: Position(col: 1, row: 1), end: Position(col: 6, row: 1))
         try #require(view.getSelection() == "other")
         expectNoLink(view)
+    }
+
+    @Test func theLastRowOfACutParagraphCanAlsoLoseItsUrlSuffix() throws {
+        let view = pane("")
+        view.resize(cols: 24, rows: 5)
+        view.render(String(repeating: "a", count: 24) + " https://example.org.net")
+        let start = Position(col: 9, row: 1)
+        let end = Position(col: 16, row: 1)
+        view.setSelectionRange(start: start, end: end)
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == ["https://example.org.net"])
+        view.requests.removeAll()
+        view.withTerminal { $0.resize(cols: 20, rows: 5) }
+        view.frameTick()
+        view.setSelectionRange(start: start, end: end)
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
+    @Test func aSpaceAtACutCanBelongToAFileName() throws {
+        let view = pane("")
+        view.resize(cols: 12, rows: 5)
+        view.render("/tmp/new file.txt")
+        select(view, from: 2, to: 5)
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == ["/tmp/new file.txt"])
+        view.requests.removeAll()
+        view.withTerminal { $0.resize(cols: 9, rows: 5) }
+        view.frameTick()
+        select(view, from: 2, to: 5)
+        try #require(view.getSelection() == "mp/")
+        expectNoLink(view)
+    }
+
+    @Test func aSpaceBeforeACutTerminatesAUrl() throws {
+        let view = pane("")
+        view.resize(cols: 24, rows: 5)
+        view.render("https://example.org text after the link")
+        view.withTerminal { $0.resize(cols: 20, rows: 5) }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org"])
     }
 
     @Test func aShortLinkBeforeACutAndAReplacementAfterItRemainUsable() throws {

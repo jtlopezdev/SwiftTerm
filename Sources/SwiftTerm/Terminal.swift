@@ -10193,12 +10193,18 @@ open class Terminal {
         /// row. A cut after a match can also hide the rest of its name.
         func hasBoundaries(for match: Range<String.Index>) -> Bool {
             if missingSuffix {
-                guard let next = text[match.upperBound...].unicodeScalars.first,
-                      " \"')]>".unicodeScalars.contains(next) else { return false }
+                guard let next = text[match.upperBound...].unicodeScalars.first else { return false }
+                // A space terminates a URL, but can be part of a file name.
+                if next == " " {
+                    guard Terminal.ghosttyImplicitSchemeRegex?.firstMatch(
+                        in: text, options: .anchored, range: NSRange(match, in: text)) != nil else { return false }
+                } else if !"\"')]>".unicodeScalars.contains(next) {
+                    return false
+                }
             }
             guard missingPrefix else { return true }
-            guard let previous = text[..<match.lowerBound].unicodeScalars.last,
-                  " \"'([<".unicodeScalars.contains(previous) else { return false }
+            guard let previous = text[..<match.lowerBound].unicodeScalars.last else { return false }
+            if previous != " " { return "\"'([<".unicodeScalars.contains(previous) }
             return Terminal.ghosttyImplicitDirectPrefixRegex?.firstMatch(
                 in: text, options: .anchored, range: NSRange(match, in: text)) != nil
         }
@@ -10207,6 +10213,7 @@ open class Terminal {
     private static let ghosttyImplicitURLSchemes = #"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:"#
     private static let ghosttyImplicitPathCharacters = #"[\w\-.~:\/?#@!$&*+;=%]"#
 
+    private static let ghosttyImplicitSchemeRegex = try? NSRegularExpression(pattern: ghosttyImplicitURLSchemes)
     private static let ghosttyImplicitDirectPrefixRegex = try? NSRegularExpression(
         pattern: ghosttyImplicitURLSchemes + #"|\.\.?/|(?<!\w)~/|(?<![\w~/])/(?!/)"#)
     private static let ghosttyImplicitPathTokenRegex = try? NSRegularExpression(
@@ -10521,8 +10528,12 @@ open class Terminal {
         // rows. Such a seam stays wrapped, but is no longer a screen edge.
         var missingPrefix = buffer.lines[startRow].isWrapped &&
             (startRow == 0 || buffer.lines[startRow - 1].getTrimmedLength() > 0)
-        var missingSuffix = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
+        // The final row of a cut paragraph can itself have lost a suffix,
+        // even if no further row follows it.
+        let cutBefore = missingPrefix && !buffer.lines[startRow].isScreenEdgeWrapped
+        let cutAfter = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
             buffer.lines[endRow + 1].getTrimmedLength() > 0
+        var missingSuffix = cutBefore || cutAfter
         if !hasOneRole {
             // Keep only the cells around the target that have its role.
             let role = roles[targetIndex]
