@@ -130,8 +130,8 @@ final class SearchEngine {
         for row in 0..<buffer.lines.count where !buffer.lines[row].isWrapped {
             let entry = logicalLine(at: row)
             let line = entry.lineAsString
-            let finished = forEachMatch(of: term, in: line, options: options, deadline: findDeadline) { found, offset in
-                results.append(result(term: options.regex ? String(line[found]) : term, at: offset, row: row,
+            let finished = forEachMatch(of: term, in: line, options: options, deadline: findDeadline) { found, range in
+                results.append(result(term: options.regex ? String(line[found]) : term, at: range, row: row,
                                       offsets: entry.lineOffsets))
                 return results.count < limit
             }
@@ -192,23 +192,19 @@ final class SearchEngine {
 #endif
             let line = entry.lineAsString
             let offsets = entry.lineOffsets
-            let termLength = term.count
             // Matches come in ascending order, so the row of a match is
             // found from the row of the match before it, and each row's
             // column table is built one time.
             var tables = [ColumnTable?](repeating: nil, count: offsets.count)
             var startRowOffset = 0
-            let finished = forEachMatch(of: term, in: line, options: options, deadline: deadline) { found, offset in
-                let matchUpper = options.regex
-                    ? (found.upperBound.samePosition(in: line) ?? line.index(after: found.upperBound))
-                    : found.upperBound
-                let end = offset + (options.regex ? line.distance(from: found.lowerBound, to: matchUpper)
-                                                  : termLength)
+            let finished = forEachMatch(of: term, in: line, options: options, deadline: deadline) { _, range in
+                let offset = range.lowerBound
+                let end = range.upperBound
                 while startRowOffset < offsets.count - 1 && offset >= offsets[startRowOffset + 1] {
                     startRowOffset += 1
                 }
                 var endRowOffset = startRowOffset
-                while endRowOffset < offsets.count - 1 && end >= offsets[endRowOffset + 1] {
+                while endRowOffset < offsets.count - 1 && end > offsets[endRowOffset + 1] {
                     endRowOffset += 1
                 }
                 if row + startRowOffset >= endRow {
@@ -255,7 +251,7 @@ final class SearchEngine {
     }
 
     /// Calls `body` for each match in `line` that the options accept, with
-    /// the match and its character offset in the line. The matches are in
+    /// the match and its UTF-16 range in the line. The matches are in
     /// ascending order and do not overlap. `body` returns false to stop.
     ///
     /// With a `deadline` (uptime nanoseconds), the search stops when the
@@ -268,7 +264,7 @@ final class SearchEngine {
     @discardableResult
     private func forEachMatch (of term: String, in line: String, options: SearchOptions,
                                deadline: UInt64? = nil,
-                               _ body: (_ found: Range<String.Index>, _ offset: Int) -> Bool) -> Bool {
+                               _ body: (_ found: Range<String.Index>, _ range: Range<Int>) -> Bool) -> Bool {
         var matchCount = 0
         // The clock is read one time for each 64 matches.
         func isLate () -> Bool {
@@ -278,12 +274,13 @@ final class SearchEngine {
         }
         var lower = line.startIndex
         var lowerOffset = 0
-        // The offset of `found`, counted from the end of the match before it.
-        func offset (of found: Range<String.Index>) -> Int {
-            let offset = lowerOffset + line.distance(from: lower, to: found.lowerBound)
-            lowerOffset = offset + line.distance(from: found.lowerBound, to: found.upperBound)
+        // Count from the previous match to keep a long line linear. Joined
+        // graphemes can span cells, and a query may use a different normalization.
+        func offsets (of found: Range<String.Index>) -> Range<Int> {
+            let offset = lowerOffset + line.utf16.distance(from: lower, to: found.lowerBound)
+            lowerOffset = offset + line.utf16.distance(from: found.lowerBound, to: found.upperBound)
             lower = found.upperBound
-            return offset
+            return offset..<lowerOffset
         }
         if options.regex {
             guard let regex = regex(for: term, caseSensitive: options.caseSensitive) else {
@@ -316,7 +313,7 @@ final class SearchEngine {
                           !options.wholeWord || self.isWholeWord(found, in: line) else {
                         return
                     }
-                    if !body(found, offset(of: found)) {
+                    if !body(found, offsets(of: found)) {
                         stop.pointee = true
                     }
                 }
@@ -327,14 +324,14 @@ final class SearchEngine {
             if isLate() {
                 return false
             }
-            if !body(found, offset(of: found)) {
+            if !body(found, offsets(of: found)) {
                 return true
             }
         }
         return true
     }
 
-    /// For one buffer row, the column of each character offset in its text.
+    /// For one buffer row, the column of each UTF-16 offset in its text.
     /// This holds the results of `stringLengthToBufferSize` for all offsets.
     private struct ColumnTable {
         var start: [Int] = [0]
@@ -363,7 +360,7 @@ final class SearchEngine {
         while column < line.count {
             let cell = line.packedView(at: column)
             let width = max(1, Int(cell.width))
-            let count = cell.getText().count
+            let count = cell.getText().utf16.count
             if count > 0 {
                 // An offset in the middle of a cell's text.
                 for _ in 1..<count {
@@ -561,20 +558,18 @@ final class SearchEngine {
         let cacheEntry = logicalLine(at: row)
         let stringLine = cacheEntry.lineAsString
         let offsets = cacheEntry.lineOffsets
-        let offset = bufferColsToStringOffset(startRow: row, cols: col)
+        let offset = bufferColsToStringOffset(startRow: row, cols: col, offsets: offsets)
         let options = searchOptions ?? SearchOptions()
-        let clampedOffset = min(offset, stringLine.count)
-        let offsetIndex = stringLine.index(stringLine.startIndex, offsetBy: clampedOffset)
-
-        if isReverseSearch && !options.regex && clampedOffset - term.count < 0 {
-            return nil
-        }
+        // A cell boundary can be inside a Character when the terminal moved
+        // the cursor between two scalars. Rounding would skip the next cell.
+        let offsetIndex = String.Index(utf16Offset: min(offset, stringLine.utf16.count), in: stringLine)
         guard let found = match(of: term, in: stringLine, from: offsetIndex, options: options,
                                 isReverseSearch: isReverseSearch) else {
             return nil
         }
-        let foundIndex = stringLine.distance(from: stringLine.startIndex, to: found.lowerBound)
-        return result(term: options.regex ? String(stringLine[found]) : term, at: foundIndex, row: row, offsets: offsets)
+        let start = stringLine.textInputUTF16Offset(of: found.lowerBound)
+        let end = stringLine.textInputUTF16Offset(of: found.upperBound)
+        return result(term: options.regex ? String(stringLine[found]) : term, at: start..<end, row: row, offsets: offsets)
     }
 
     /// The text of the logical line that starts at `row`, from the cache.
@@ -652,21 +647,20 @@ final class SearchEngine {
         return nil
     }
 
-    /// The result for `matchTerm` found `foundIndex` characters into the
-    /// logical line that starts at `row`, whose rows start at `offsets`.
-    private func result (term matchTerm: String, at foundIndex: Int, row: Int, offsets: [Int]) -> SearchResult {
+    /// Map a matched UTF-16 range back to the cells of the logical line.
+    private func result (term matchTerm: String, at range: Range<Int>, row: Int, offsets: [Int]) -> SearchResult {
         var startRowOffset = 0
-        while startRowOffset < offsets.count - 1 && foundIndex >= offsets[startRowOffset + 1] {
+        while startRowOffset < offsets.count - 1 && range.lowerBound >= offsets[startRowOffset + 1] {
             startRowOffset += 1
         }
 
         var endRowOffset = startRowOffset
-        while endRowOffset < offsets.count - 1 && (foundIndex + matchTerm.count) >= offsets[endRowOffset + 1] {
+        while endRowOffset < offsets.count - 1 && range.upperBound > offsets[endRowOffset + 1] {
             endRowOffset += 1
         }
 
-        let startColOffset = foundIndex - offsets[startRowOffset]
-        let endColOffset = foundIndex + matchTerm.count - offsets[endRowOffset]
+        let startColOffset = range.lowerBound - offsets[startRowOffset]
+        let endColOffset = range.upperBound - offsets[endRowOffset]
         let startColIndex = stringLengthToBufferSize(
             row: row + startRowOffset, offset: startColOffset, roundUp: false)
         let endColIndex = stringLengthToBufferSize(
@@ -692,7 +686,7 @@ final class SearchEngine {
         while column < line.count {
             let cell = line.packedView(at: column)
             let width = max(1, Int(cell.width))
-            let nextStringOffset = stringOffset + cell.getText().count
+            let nextStringOffset = stringOffset + cell.getText().utf16.count
             if offset < nextStringOffset {
                 return roundUp ? column + width : column
             }
@@ -705,35 +699,18 @@ final class SearchEngine {
         return column
     }
 
-    private func bufferColsToStringOffset (startRow: Int, cols: Int) -> Int {
-        let buffer = terminal.displayBuffer
-        var lineIndex = startRow
-        var offset = 0
-        var remainingCols = cols
-
-        while remainingCols > 0 && lineIndex < buffer.lines.count {
-            let line = buffer.lines[lineIndex]
-            let limit = min(remainingCols, terminal.cols)
-            if limit > 0 {
-                var column = 0
-                while column < limit {
-                    let cell = line.packedView(at: column)
-                    let width = max(1, Int(cell.width))
-                    offset += cell.getText().count
-                    column += width
-                }
-            }
-            lineIndex += 1
-            if lineIndex >= buffer.lines.count {
-                break
-            }
-            let nextLine = buffer.lines[lineIndex]
-            if !nextLine.isWrapped {
-                break
-            }
-            remainingCols -= terminal.cols
+    private func bufferColsToStringOffset (startRow: Int, cols: Int, offsets: [Int]) -> Int {
+        let width = max(terminal.cols, 1)
+        let row = min(max(0, cols / width), offsets.count - 1)
+        let limit = min(cols - row * width, width)
+        let line = terminal.displayBuffer.lines[startRow + row]
+        var offset = offsets[row]
+        var column = 0
+        while column < min(limit, line.count) {
+            let cell = line.packedView(at: column)
+            offset += cell.getText().utf16.count
+            column += max(1, Int(cell.width))
         }
-
         return offset
     }
 }
