@@ -3,6 +3,67 @@ import Testing
 @testable import SwiftTerm
 
 struct SearchNavigationTests {
+    @Test func newOutputDoesNotTrapFindOnTheCurrentMatch() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "aa aa")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: "aa")?.col == 0)
+        }
+        terminal.feed(text: " aa")
+        terminal.terminalLock.withLock {
+            service.invalidate()
+            service.updateLastSelection(SearchSelection(start: Position(col: 0, row: 0),
+                                                        end: Position(col: 2, row: 0)))
+            #expect(service.findNext(term: "aa")?.col == 3)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func editingAQueryKeepsTheSelectionOnACountedMatch(forward: Bool) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "aaaaa")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: "a")?.col == 0)
+            #expect(service.findNext(term: "a")?.col == 1)
+            let selected = forward ? service.findNext(term: "aa") : service.findPrevious(term: "aa")
+            #expect(selected?.col == 2)
+            #expect(service.findNext(term: "aa")?.col == 0)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func togglingCaseSensitivityUsesTheNewMatchBoundaries(forward: Bool) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "Aaaaa")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: "aa", options: .init(caseSensitive: true))?.col == 1)
+            let selected = forward ? service.findNext(term: "aa") : service.findPrevious(term: "aa")
+            // The term is unchanged. Advance past the old match, wrapping
+            // in the requested direction, as in the bar's options menu.
+            #expect(selected?.col == (forward ? 0 : 2))
+            #expect(service.findPrevious(term: "aa")?.col == (forward ? 2 : 0))
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func anArbitrarySelectionCannotCreateAnOverlappingMatch(invalidated: Bool) {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "aaaaa")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: "aa")?.col == 0)
+            if invalidated { service.invalidate() }
+            service.updateLastSelection(SearchSelection(start: Position(col: 1, row: 0),
+                                                        end: Position(col: 3, row: 0)))
+            // Resume past the selection. With no counted match starting
+            // at or beyond column 3, Find Next must wrap to column zero.
+            #expect(service.findNext(term: "aa")?.col == 0)
+        }
+    }
+
     @Test func bothDirectionsIncludeTheOldestRetainedContinuation() {
         let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 8, rows: 2)
         let service = SearchService(terminal: terminal)
@@ -80,6 +141,22 @@ struct SearchNavigationTests {
             #expect(service.findPrevious(term: "missing") == nil)
 #if DEBUG
             #expect(service.testingSearchRowVisits - start == terminal.displayBuffer.lines.count)
+#endif
+        }
+    }
+
+    @Test func aForwardMissWrapsToTheStartOfTheLineOnlyOnce() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 80, rows: 24, scrollback: 1000)
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: String(repeating: "x", count: 80 * 500 - 1) + "B")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: "B")?.row == 499)
+#if DEBUG
+            let start = service.testingSearchRowVisits
+#endif
+            #expect(service.findNext(term: "missing") == nil)
+#if DEBUG
+            #expect(service.testingSearchRowVisits - start <= terminal.displayBuffer.lines.count + 1)
 #endif
         }
     }
