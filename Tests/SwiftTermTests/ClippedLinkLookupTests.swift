@@ -1,0 +1,92 @@
+import Testing
+@testable import SwiftTerm
+
+extension LinkLookupTests {
+    @Test(arguments: ["\u{1b}[T", "\u{1b}[1;1H\u{1b}[L", "\u{1b}[1;1H\u{1b}M"])
+    func insertingAboveAnOrphanedPathDoesNotGiveItANewBeginning(command: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3, scrollback: 0))
+        terminal.feed(text: "https://example.org/etc/hosts\r\nnext\r\nlast")
+        try #require(terminal.getText(start: Position(col: 0, row: 0), end: Position(col: 10, row: 0)) == "/etc/hosts")
+        try #require(destination(in: terminal, column: 1) == nil)
+        terminal.feed(text: command)
+        try #require(terminal.getText(start: Position(col: 0, row: 1), end: Position(col: 10, row: 1)) == "/etc/hosts")
+        #expect(destination(in: terminal, column: 1, row: 1) == nil)
+    }
+
+    private func destination(in terminal: Terminal, column: Int = 8, row: Int = 0) -> String? {
+        let cell = Terminal.LinkLookupLocation.screen(Position(col: column, row: row))
+        return terminal.linkMatch(at: cell, mode: .explicitAndImplicit, includingClippedText: true)?.text
+    }
+
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[T", "\u{1b}[3;1H\n", "\u{1b}[2;1H\u{1b}[M",
+                      "\u{1b}[2;1H\u{1b}[L", "\u{1b}[2;1H\u{1b}M"], ["", "\u{1b}[?69h"])
+    func aMovedSuffixCannotShortenTheHost(command: String, margins: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
+        let url = "https://example.org.test/file"
+        terminal.feed(text: url)
+        try #require(destination(in: terminal) == url)
+        terminal.feed(text: margins + "\u{1b}[2;3r" + command)
+        #expect(destination(in: terminal) == nil)
+    }
+
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[4;1H\n", "\u{1b}[2;1H\u{1b}[M"])
+    func movingBothRowsPreservesTheWholeLink(command: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 4))
+        let url = "https://example.org.test/file"
+        terminal.feed(text: "a\r\nb\r\n" + url + "\u{1b}[2;4r" + command)
+        #expect(destination(in: terminal, row: 1) == url)
+        #expect(destination(in: terminal, row: 2) == url)
+    }
+
+    @Test(arguments: ["", "\u{1b}[?1049h"])
+    func aNarrowerViewportCannotInventAShorterURL(screen: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 5))
+        let url = "https://example.org.test/file"
+        terminal.feed(text: screen + "A " + url)
+        try #require(destination(in: terminal, column: 10) == url)
+        terminal.resize(cols: 21, rows: 5)
+        terminal.feed(text: "\rB")
+        let match = destination(in: terminal, column: 10)
+        #expect(match == nil || match == url)
+    }
+
+    @Test(arguments: [" ", "\u{1b}[1C"])
+    func aSpaceAtACutCanBelongToAFileName(gap: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 12, rows: 5))
+        terminal.feed(text: "/tmp/new\(gap)file.txt")
+        try #require(destination(in: terminal, column: 2) == "/tmp/new file.txt")
+        terminal.resize(cols: 9, rows: 5)
+        #expect(destination(in: terminal, column: 2) == nil)
+    }
+
+    @Test(arguments: ["/tmp/two.txt", "./two.txt", "../two.txt", "~/two.txt", "https://example.org"])
+    func aSeparatePathBeforeACutIsStillUsable(following: String) throws {
+        let first = "/tmp/one.txt"
+        let width = first.count + following.count
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: width, rows: 5))
+        terminal.feed(text: first + " " + following)
+        terminal.resize(cols: width - 1, rows: 5)
+        #expect(destination(in: terminal) == first)
+    }
+
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[3;1H\n", "\u{1b}[2;1H\u{1b}[M"], ["", "\u{1b}[?69h"])
+    func aMovedPathCannotBorrowAnotherURL(command: String, margins: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
+        terminal.feed(text: "https://a.io\r\nhttps://example.org/etc/hosts")
+        let file = Terminal.LinkLookupLocation.screen(Position(col: 1, row: 1))
+        let header = Terminal.LinkLookupLocation.screen(Position(col: 8, row: 0))
+        terminal.feed(text: margins + "\u{1b}[2;3r" + command)
+        #expect(terminal.link(at: file, mode: .explicitAndImplicit) == nil)
+        #expect(terminal.link(at: header, mode: .explicitAndImplicit) == "https://a.io")
+    }
+
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[1;1H\u{1b}[M"], ["", "\u{1b}[?69h"])
+    func aLostURLPrefixCannotLeaveAFileLink(command: String, margins: String) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
+        terminal.feed(text: "\u{1b}[?1049hhttps://example.org/etc/hosts" + margins + command)
+        let point = Terminal.LinkLookupLocation.screen(Position(col: 1, row: 0))
+        #expect(terminal.link(at: point, mode: .explicitAndImplicit) == nil)
+        terminal.feed(text: "\u{1b}[1;1H/etc/hosts")
+        #expect(terminal.link(at: point, mode: .explicitAndImplicit) == "/etc/hosts")
+    }
+}
