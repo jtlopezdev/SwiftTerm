@@ -209,6 +209,12 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// Records that cells in `start ..< end` can contain written data.
     @inline(__always)
     private func noteWritten (from start: Int, upTo end: Int) {
+        if start < end { eraseCuts(in: start..<end) }
+        markUsed(from: start, upTo: end)
+    }
+
+    @inline(__always)
+    private func markUsed(from start: Int, upTo end: Int) {
         if start < usedStart { usedStart = max(start, 0) }
         if end > usedLength { usedLength = min(end, storage.count) }
     }
@@ -361,6 +367,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     func setPackedCell(_ cell: PackedCell, at index: Int) {
         let target = min(index, storage.count - 1)
         storage.setRawCell(cell, at: target)
+        if !truncatedAfter.isEmpty { truncatedAfter.remove(target) }
         if target >= usedLength { usedLength = target &+ 1 }
         if target < usedStart { usedStart = target }
         bump()
@@ -653,6 +660,7 @@ public final class BufferLine: CustomDebugStringConvertible {
             return storage.cell(at: index)
         }
         set(value) {
+            if !truncatedAfter.isEmpty { truncatedAfter.remove(min(index, storage.count - 1)) }
             if index >= storage.count {
                 // All bugs I was aware of have been handled, but keep this message here to
                 // help future refactorings.
@@ -930,7 +938,6 @@ public final class BufferLine: CustomDebugStringConvertible {
         let length = storage.count
         let idx = min(end, length)
         if start < idx {
-            eraseCuts(in: start..<idx)
             storage.fill(with: fill, in: start..<idx)
         }
         noteWritten(from: start, upTo: idx)
@@ -993,7 +1000,6 @@ public final class BufferLine: CustomDebugStringConvertible {
     func fill(with packed: PackedCell, atCol: Int, len: Int)
     {
         let columns = atCol..<(atCol + len)
-        eraseCuts(in: columns)
         storage.fill(with: packed, in: columns)
         // The margin-scroll paths blank the exposed row after moving cells.
         // Any command prompt left in that rectangle has been discarded.
@@ -1128,7 +1134,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         // the copy inside both lines; a caller with a bad range copies less.
         guard srcCol >= 0, dstCol >= 0 else { return }
         let len = max (0, min (requestedLen, src.count - srcCol, count - dstCol))
-        defer { noteWritten(from: dstCol, upTo: dstCol + len) }
+        defer { markUsed(from: dstCol, upTo: dstCol + len) }
         let movesSemanticHardContinuation = srcCol == 0 && dstCol == 0 && len >= count
         let movedSemanticHardContinuationGroup = src.semanticHardContinuationGroup
         if len > 0 {

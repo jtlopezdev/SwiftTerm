@@ -559,7 +559,8 @@ struct MacSelectedLinkTests {
         #expect(view.requests.map(\.link) == ["https://example.org"])
     }
 
-    @Test func aShortLinkBeforeACutAndAReplacementAfterItRemainUsable() throws {
+    @Test(arguments: ["\u{1b}[K", "", "\u{1b}[1m"])
+    func aShortLinkBeforeACutAndAReplacementAfterItRemainUsable(prefix: String) throws {
         let view = pane("")
         view.resize(cols: 40, rows: 5)
         view.render("https://example.org and more text")
@@ -567,10 +568,26 @@ struct MacSelectedLinkTests {
         view.paint()
         select(view, from: 8, to: 15)
         try #require(view.openSelectedLink())
-        view.render("\r\u{1b}[Khttps://changed.org")
+        view.render("\r\(prefix)https://changed.org")
         select(view, from: 8, to: 15)
+        try #require(view.getSelection() == "changed")
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org", "https://changed.org"])
+    }
+
+    @Test func replacingTheClippedCellStartsANewDestination() throws {
+        let view = pane("")
+        view.resize(cols: 40, rows: 5)
+        view.render("https://example.org.test/file")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.render("\rhttps://changed.or")
+        select(view, from: 8, to: 15)
+        expectNoLink(view)
+        view.render("g")
+        select(view, from: 8, to: 15)
+        try #require(view.getSelection() == "changed")
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://changed.org"])
     }
 
     private func resizedAlternateScreen(_ text: String, from: Int, to: Int) -> Probe {
