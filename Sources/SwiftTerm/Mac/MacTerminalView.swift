@@ -1728,15 +1728,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // Scroller position is managed by Auto Layout constraints
     }
 
-    open override func hitTest(_ point: NSPoint) -> NSView? {
-        // AppKit supplies a point in the parent's coordinates. The scroller's
-        // frame is local to the terminal, which can be inset inside a pane.
-        if scrollerStyle == .overlay, !scroller.isHiddenOrHasHiddenAncestor,
-           scroller.frame.contains(convert(point, from: superview)) {
-            return scroller
-        }
-        return super.hitTest(point)
-    }
 
     /// This method sents the `nativeForegroundColor` and `nativeBackgroundColor`
     /// to match macOS default colors for text and its background.

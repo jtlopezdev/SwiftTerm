@@ -172,6 +172,12 @@ struct FontResizeColumnsTests {
         #expect(parent.hitTest(view.convert(center, to: parent)) === scroller)
         let top = NSPoint(x: center.x, y: scroller.frame.maxY - 2)
         #expect(parent.hitTest(view.convert(top, to: parent)) === scroller)
+        // A custom Find provider can place a control above the scrollbar.
+        button.frame.origin.x = view.bounds.maxX - button.frame.width
+        try #require(button.frame.contains(center))
+        #expect(parent.hitTest(view.convert(center, to: parent)) === button)
+        button.removeFromSuperview()
+        #expect(parent.hitTest(view.convert(center, to: parent)) === scroller)
         view.isHidden = true
         #expect(parent.hitTest(view.convert(center, to: parent)) !== scroller)
     }
