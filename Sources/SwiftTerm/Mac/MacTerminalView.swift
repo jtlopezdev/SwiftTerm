@@ -3983,10 +3983,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         } else {
             scrollDown(lines: autoScrollDelta)
         }
-        // Extend the selection to the pointer's position under the new viewport.
-        if selection.active, let point = lastSelectionDragPoint {
-            let hit = calculateMouseHit(at: point).grid
-            selection.dragExtend(bufferPosition: Position(col: hit.col, row: hit.row))
+        // Read the new viewport and extend the selection in the same lock
+        // transaction so output cannot move the hit into another row.
+        if let point = lastSelectionDragPoint {
+            withTerminal { _ in
+                guard selection.active else { return }
+                selection.dragExtend(bufferPosition: calculateMouseHitLocked(at: point).grid)
+            }
         }
         setNeedsDisplay(bounds)
     }

@@ -113,6 +113,51 @@ struct CopyOnSelectTests {
         }
     }
 
+    private final class SelectionLockProbe: TerminalView {
+        let callbacks = Locked([Bool]())
+
+        nonisolated override func selectionChanged(source: Terminal) {
+            let locked = source.terminalLock.isLockedByCurrentThread
+            callbacks.withLock { $0.append(locked) }
+            super.selectionChanged(source: source)
+        }
+    }
+
+    @Test func scrollingASelectionHoldsTheTerminalLockUntilTheRangeHasChanged() throws {
+        let view = SelectionLockProbe(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        let h = Harness(view: view)
+        view.feed(text: (0..<80).map { "\r\nline \($0)" }.joined())
+        let top = view.withTerminal { $0.displayBuffer.yDisp }
+        try #require(top > 0)
+
+        h.press(col: 2, row: 3)
+        h.dragTo(col: 0, row: 0)
+        let before = try #require(view.getSelection())
+        view.callbacks.withLock { $0.removeAll() }
+
+        // Hold the pointer still at the top edge. Only the timer can
+        // extend the selection into history until we release the mouse.
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while view.withTerminal({ $0.displayBuffer.yDisp }) == top && Date() < deadline {
+            RunLoop.current.run(mode: .eventTracking, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        let (visibleTop, end) = view.withTerminal { ($0.displayBuffer.yDisp, view.selection.end) }
+        let callbacks = view.callbacks.withLock { $0 }
+        let during = view.getSelection()
+        #expect(h.copied == nil)
+        #expect(h.delegate.finished.isEmpty)
+        h.release(col: 0, row: 0)
+
+        #expect(visibleTop < top)
+        #expect(end == Position(col: 0, row: visibleTop))
+        try #require(!callbacks.isEmpty)
+        #expect(callbacks.allSatisfy { $0 })
+        let extended = try #require(during)
+        #expect(extended.count > before.count && extended.hasSuffix(before))
+        #expect(h.delegate.finished == [extended])
+        #expect(h.copied == extended)
+    }
+
     @Test func dragCopiesOnlyAtMouseUp() {
         let h = Harness()
 
