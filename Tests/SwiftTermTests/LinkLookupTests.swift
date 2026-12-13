@@ -57,6 +57,30 @@ final class LinkLookupTests: TerminalDelegate {
         #expect(terminal.link(at: .screen(Position(col: 1, row: 0)), mode: .explicitOnly) == target)
     }
 
+    @Test(arguments: ["", "\u{1b}]133;A\u{7}"])
+    func detectedLinkMatchesExactlyItsCellsAfterSplitGrapheme(_ role: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 80, rows: 2))
+        let url = "https://example.org/界"
+        // CUP forces a break between the Prepend scalar and 'q' in the grid.
+        // They combine when the row is joined for regex lookup. Add a
+        // supplementary scalar to exercise UTF-16 offsets as well.
+        terminal.feed(text: "🙂 \(role)\u{d4e}\u{1b}[1;5Hq \(url) ")
+        let columns = 6..<28  // The final glyph spans two columns.
+        try #require(terminal.getCharData(col: 6, row: 0)?.getCharacter() == "h")
+        let line = terminal.displayBuffer.lines[0]
+        #expect((line[0].semanticContent == line[6].semanticContent) == role.isEmpty)
+        for col in (columns.lowerBound - 1)...columns.upperBound {
+            let match = terminal.linkMatch(at: .buffer(Position(col: col, row: 0)),
+                                           mode: .explicitAndImplicit)
+            if columns.contains(col) {
+                #expect(match?.text == url)
+                #expect(match?.range == columns)
+            } else {
+                #expect(match == nil)
+            }
+        }
+    }
+
     @Test func testExplicitLinkLookup() {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 1))
         terminal.feed(text: "abc")
