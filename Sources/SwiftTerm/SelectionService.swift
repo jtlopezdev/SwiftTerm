@@ -36,8 +36,12 @@ public class SelectionService: CustomDebugStringConvertible {
         let rows: [Row]
     }
     
-    /// Use exclusive column endpoints for portable selection clients.
-    var exclusiveEnd: Bool
+    /// The endpoint convention chosen by the host.
+    let exclusiveEnd: Bool
+
+    // Unlike a mouse drag, Find and the portable cell API supply an exact
+    // end, including the position just beyond the last cell.
+    var hasExclusiveEnd: Bool { exclusiveEnd || shape == .exactUpper }
 
     public init (terminal: Terminal, exclusiveEnd: Bool = false)
     {
@@ -77,7 +81,7 @@ public class SelectionService: CustomDebugStringConvertible {
             return
         }
 
-        let (first, last) = Position.compare (start, end) == .before ? (start, end) : (end, start)
+        let (first, last) = orderedEndpoints
         let intersectsRegion = first.row <= bottom && last.row >= top
         guard intersectsRegion else {
             return
@@ -162,7 +166,7 @@ public class SelectionService: CustomDebugStringConvertible {
             return
         }
 
-        let (first, last) = Position.compare (start, end) == .before ? (start, end) : (end, start)
+        let (first, last) = orderedEndpoints
         guard first.row <= bottom && last.row >= top else {
             return
         }
@@ -261,7 +265,7 @@ public class SelectionService: CustomDebugStringConvertible {
     func selectedColumnsRange (row: Int, cols: Int) -> Range<Int>?
     {
         SelectionService.selectedColumns (row: row, cols: cols, start: start, end: end,
-                                          block: isBlock, exclusiveEnd: exclusiveEnd)
+                                          block: isBlock, exclusiveEnd: hasExclusiveEnd)
     }
 
     /// The columns a selection covers on one row, or nil when it covers none.
@@ -389,7 +393,7 @@ public class SelectionService: CustomDebugStringConvertible {
     }
 
     /// Counts the changes to the selected range: `start`, `end`, `active`
-    /// and `isBlock`. The views compare the value at the start and at the end
+    /// and the selection shape. The views compare the value at the start and at the end
     /// of a user gesture to know if the gesture changed the selection.
     ///
     /// A translation of the selection for an in-place scroll does not count,
@@ -433,9 +437,20 @@ public class SelectionService: CustomDebugStringConvertible {
     /// `end`, on every row between them. Otherwise it runs from `start` to
     /// `end` in reading order. ``startBlockSelection(bufferPosition:)`` makes
     /// a block; every other way of starting a selection makes a stream.
-    public private(set) var isBlock: Bool = false {
+    public var isBlock: Bool { shape == .block }
+
+    private var orderedEndpoints: (lower: Position, upper: Position) {
+        Position.compare(start, end) == .after ? (end, start) : (start, end)
+    }
+
+    // Remember which boundary is exact, even as a drag crosses it and
+    // reverses direction. Its position comes from the current endpoints so
+    // scrolling the selection never has a third position to update.
+    private enum Shape { case stream, block, exactLower, exactUpper }
+
+    private var shape = Shape.stream {
         didSet {
-            if isBlock != oldValue { revision &+= 1 }
+            if shape != oldValue { revision &+= 1 }
         }
     }
 
@@ -449,7 +464,7 @@ public class SelectionService: CustomDebugStringConvertible {
         selectionMode = .character
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
-        isBlock = false
+        shape = .stream
         setActiveAndNotify()
     }
 
@@ -458,6 +473,7 @@ public class SelectionService: CustomDebugStringConvertible {
     /// between them, as an Option-drag does in Terminal.app.
     public func startBlockSelection (bufferPosition: Position)
     {
+        shape = .block
         let point = clamp (terminal.displayBuffer, bufferPosition)
         start = point
         end = point
@@ -466,19 +482,20 @@ public class SelectionService: CustomDebugStringConvertible {
         selectionMode = .character
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
-        isBlock = true
         setActiveAndNotify()
     }
         
     func clamp (_ buffer: Buffer, _ p: Position) -> Position {
         let maxRow = max(0, buffer.lines.count - 1)
-        return Position(col: max(0, min(p.col, exclusiveEnd ? buffer.cols : buffer.cols - 1)),
+        return Position(col: max(0, min(p.col, hasExclusiveEnd ? buffer.cols : buffer.cols - 1)),
                         row: max(0, min(p.row, maxRow)))
     }
-    /**
-     * Sets the selection, this is validated against the
-     */
     public func setSelection (start: Position, end: Position) {
+        setSelection(start: start, end: end, exactEnd: false)
+    }
+
+    func setSelection (start: Position, end: Position, exactEnd: Bool) {
+        shape = exactEnd ? .exactUpper : .stream
         let buffer = terminal.displayBuffer
         let sclamped = clamp (buffer, start)
         let eclamped = clamp (buffer, end)
@@ -490,7 +507,6 @@ public class SelectionService: CustomDebugStringConvertible {
         selectionMode = .character
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
-        isBlock = false
 
         setActiveAndNotify()
     }
@@ -505,7 +521,7 @@ public class SelectionService: CustomDebugStringConvertible {
         selectionMode = .character
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
-        isBlock = false
+        shape = .stream
         setActiveAndNotify()
     }
     
@@ -530,6 +546,7 @@ public class SelectionService: CustomDebugStringConvertible {
      * The locoation is buffer-relative
      */
     public func setSoftStart (bufferPosition: Position) {
+        if !isBlock { shape = .stream }
         start = bufferPosition
         end = bufferPosition
         setActiveAndNotify()
@@ -599,12 +616,7 @@ public class SelectionService: CustomDebugStringConvertible {
                 shouldSwapStart = true
             }
         }
-        if (shouldSwapStart) {
-            start = end
-        }
-        end = adjustedNewEnd
-        
-        setActiveAndNotify()
+        extendStream(from: shouldSwapStart ? end : start, to: adjustedNewEnd)
     }
     
     /**
@@ -644,19 +656,7 @@ public class SelectionService: CustomDebugStringConvertible {
             adjustedPosition = extendToWordBoundary(position: bufferPosition, in: terminal.displayBuffer, direction: direction)
         }
         
-        switch Position.compare (adjustedPosition, pivot) {
-        case .after:
-            start = pivot
-            end = adjustedPosition
-        case .before:
-            start = adjustedPosition
-            end = pivot
-        case .equal:
-            start = pivot
-            end = pivot
-        }
-        
-        setActiveAndNotify()
+        extendStream(from: pivot, to: adjustedPosition, ordered: true)
     }
     
     /**
@@ -713,7 +713,19 @@ public class SelectionService: CustomDebugStringConvertible {
             adjustedEnd = extendToWordBoundary(position: bufferPosition, in: terminal.displayBuffer, direction: direction)
         }
 
-        end = adjustedEnd
+        extendStream(from: start, to: adjustedEnd)
+    }
+
+    private func extendStream (from anchor: Position, to point: Position, ordered: Bool = false) {
+        let direction = Position.compare(point, anchor)
+        if shape == .exactUpper || shape == .exactLower {
+            let fixed = shape == .exactUpper ? orderedEndpoints.upper : orderedEndpoints.lower
+            let exact: Shape = direction == .after ? .exactLower : .exactUpper
+            shape = anchor == fixed ? exact : .stream
+        }
+        let swap = ordered && direction == .before
+        start = swap ? point : anchor
+        end = swap ? anchor : point
         setActiveAndNotify()
     }
     
@@ -727,7 +739,7 @@ public class SelectionService: CustomDebugStringConvertible {
         wordSelectionAnchor = nil
         rowSelectionAnchor = nil
         pivot = nil
-        isBlock = false
+        shape = .stream
         start = Position(col: 0, row: 0)
         end = Position(col: exclusiveEnd ? terminal.cols : terminal.cols - 1,
                        row: terminal.displayBuffer.lines.count - 1)
@@ -754,14 +766,13 @@ public class SelectionService: CustomDebugStringConvertible {
         selectionMode = .row
         wordSelectionAnchor = nil
         rowSelectionAnchor = row
-        isBlock = false
+        shape = .stream
         setRowSelection(from: row, through: row)
         setActiveAndNotify()
     }
 
-    /// Selects whole rows, as a triple-click and a drag do. The copied text
-    /// covers the last column of the last row, which a character selection
-    /// that ends in that column does not. The rows are clamped to the buffer.
+    /// Selects whole rows, including the last column, as a triple-click
+    /// and a drag do. The rows are clamped to the buffer.
     func select(rows: ClosedRange<Int>)
     {
         let lastRow = max(0, terminal.displayBuffer.lines.count - 1)
@@ -771,7 +782,7 @@ public class SelectionService: CustomDebugStringConvertible {
         selectionMode = .row
         wordSelectionAnchor = nil
         rowSelectionAnchor = first
-        isBlock = false
+        shape = .stream
         setRowSelection(from: first, through: last)
         setActiveAndNotify()
     }
@@ -992,7 +1003,7 @@ public class SelectionService: CustomDebugStringConvertible {
 //            row: max (min (uncheckedPosition.row, buffer.rows-1+buffer.yDisp), buffer.yDisp))
         let position = Position (col: min(terminal.cols - 1, max(uncheckedPosition.col, 0)),
                                  row: min(buffer.lines.count - 1, max(uncheckedPosition.row, 0)))
-        isBlock = false
+        shape = .stream
         if let range = smartWordRange (at: position, in: buffer) {
             start = range.start
             end = range.end
@@ -1083,7 +1094,7 @@ public class SelectionService: CustomDebugStringConvertible {
             wordSelectionAnchor = nil
             rowSelectionAnchor = nil
             selectingRows = false
-            isBlock = false
+            shape = .stream
         }
     }
 
@@ -1094,18 +1105,14 @@ public class SelectionService: CustomDebugStringConvertible {
         if isBlock {
             return blockText ()
         }
-        var (min, max) = if Position.compare(start, end) == .before {
-            (start, end)
-        } else {
-            (end, start)
+        var (min, max) = orderedEndpoints
+        // Word scanning already returns an exclusive endpoint. For character
+        // and row selections copy through the same column the renderer uses.
+        if selectionMode != .word,
+           let columns = selectedColumnsRange(row: max.row, cols: terminal.cols) {
+            max.col = columns.upperBound
         }
-        // A row selection ends in the last column and covers it, so a full
-        // last row is copied whole.
-        if selectionMode == .row {
-            max.col = terminal.cols
-        }
-        let r = terminal.getDisplayText(start: min, end: max)
-        return r
+        return terminal.getDisplayText(start: min, end: max)
     }
 
     private func blockText () -> String {
@@ -1175,6 +1182,7 @@ extension SelectionService {
                 select(row: position.row)
             default:
                 startSelection(row: position.row - terminal.displayBuffer.yDisp, col: cell.start.col)
+                shape = .exactUpper
                 end = cell.end
                 pivot = cell.start
             }
@@ -1202,6 +1210,7 @@ extension SelectionService {
             return
         }
         let anchor = pointerCell(pivot ?? start)
+        if !isBlock { shape = .exactUpper }
         if Position.compare(cell.start, anchor.start) == .before {
             start = cell.start
             end = anchor.end
