@@ -10086,104 +10086,47 @@ open class Terminal {
             return nil
         }
 
-        // Only a match over the target's characters can be its link. Find
-        // where they sit once and pass over every other match before
-        // measuring it: measuring each match from the line's start made a
-        // long line full of links quadratic.
-        let isTarget = { (cell: GhosttyImplicitCellRef) in
-            cell.row == lineMap.targetRow && lineMap.targetCol >= cell.col
-                && lineMap.targetCol < cell.col + max(1, cell.width)
-        }
-        // A combining mark can join the character before it, leaving the text
-        // shorter than its cells; a target past the text's end has no match.
-        guard let firstTarget = lineMap.cells.firstIndex(where: isTarget),
-              let lastTarget = lineMap.cells.lastIndex(where: isTarget),
-              let firstTargetIndex = lineMap.text.index(lineMap.text.startIndex, offsetBy: firstTarget,
-                                                        limitedBy: lineMap.text.endIndex),
-              let lastTargetIndex = lineMap.text.index(firstTargetIndex, offsetBy: lastTarget - firstTarget,
-                                                       limitedBy: lineMap.text.endIndex) else {
-            return nil
-        }
-        // A match can start inside the target Character (for example after a
-        // Unicode Prepend scalar like U+0600), where lowerBound > lastTargetIndex
-        // while still inside lastTarget's Character.
-        let lastTargetEnd = lastTargetIndex < lineMap.text.endIndex
-            ? lineMap.text.index(after: lastTargetIndex)
-            : lineMap.text.endIndex
-
+        // Adjacent cells can combine into one Character in the joined text.
+        // Use the regex's UTF-16 offsets, keeping the grid widths independent.
+        // Locate the target once so a line full of links stays linear.
+        let target = lineMap.cells[lineMap.targetIndex]
+        let start = lineMap.cells.prefix(lineMap.targetIndex).reduce(0) { $0 + $1.utf16Count }
+        // A URL may start inside a grapheme, for example just after a
+        // Unicode Prepend scalar. Keep the whole grapheme hit-testable.
+        let end = lineMap.text.textInputValidUTF16Offset(start + target.utf16Count, rounding: .forward)
         let matches = Self.ghosttyImplicitLinkMatches(in: lineMap.text, using: regex)
         for match in matches {
-            guard match.range.length > 0,
-                  let textRange = lineMap.text.scalarRange(for: match.range)
-            else {
-                continue
-            }
-            if textRange.lowerBound >= lastTargetEnd {
-                break
-            }
-            if textRange.upperBound <= firstTargetIndex || suppressGhosttyLikeMatch(textRange, in: lineMap.text) {
+            if match.range.lowerBound >= end { break }
+            guard match.range.length > 0, match.range.upperBound > start,
+                  let textRange = lineMap.text.scalarRange(for: match.range),
+                  !suppressGhosttyLikeMatch(textRange, in: lineMap.text) else {
                 continue
             }
 
 #if DEBUG
             testingImplicitLinkCandidates &+= 1
 #endif
-            let startOffset = lineMap.text.distance(from: lineMap.text.startIndex, to: textRange.lowerBound)
-            let endOffset = lineMap.text.distance(from: lineMap.text.startIndex, to: textRange.upperBound)
-            guard startOffset < lineMap.cells.count else {
-                continue
-            }
-            let boundedEndOffset = min(endOffset, lineMap.cells.count)
-            guard boundedEndOffset > startOffset else {
-                continue
-            }
+            let matchStart = lineMap.text.textInputValidUTF16Offset(match.range.lowerBound, rounding: .backward)
+            var offset = 0
+            var rowRanges: [LinkMatch.RowRange] = []
+            for cell in lineMap.cells {
+                if offset >= match.range.upperBound { break }
+                offset += cell.utf16Count
+                guard offset > matchStart else { continue }
 
-            var containsTarget = false
-            var rowStart: Int?
-            var rowEnd: Int?
-            var rowBounds: [Int: (start: Int, end: Int)] = [:]
-            for idx in startOffset..<boundedEndOffset {
-                let cell = lineMap.cells[idx]
-                let cellEnd = cell.col + max(1, cell.width)
-
-                if var bounds = rowBounds[cell.row] {
-                    bounds.start = min(bounds.start, cell.col)
-                    bounds.end = max(bounds.end, cellEnd)
-                    rowBounds[cell.row] = bounds
+                let upper = cell.col + cell.width
+                if let last = rowRanges.last, last.row == cell.row {
+                    rowRanges[rowRanges.count - 1] = .init(row: cell.row, range: last.range.lowerBound..<upper)
                 } else {
-                    rowBounds[cell.row] = (start: cell.col, end: cellEnd)
-                }
-
-                if cell.row == lineMap.targetRow {
-                    rowStart = min(rowStart ?? cell.col, cell.col)
-                    rowEnd = max(rowEnd ?? cellEnd, cellEnd)
-                    if lineMap.targetCol >= cell.col && lineMap.targetCol < cellEnd {
-                        containsTarget = true
-                    }
+                    rowRanges.append(.init(row: cell.row, range: cell.col..<upper))
                 }
             }
-            guard containsTarget,
-                  let rowStart,
-                  let rowEnd,
-                  rowStart < rowEnd
-            else {
-                continue
-            }
-
-            let rowRanges = rowBounds
-                .keys
-                .sorted()
-                .compactMap { row -> LinkMatch.RowRange? in
-                    guard let bounds = rowBounds[row], bounds.start < bounds.end else {
-                        return nil
-                    }
-                    return .init(row: row, range: bounds.start..<bounds.end)
-                }
+            guard let hit = rowRanges.first(where: { $0.row == target.row }) else { continue }
 
             return LinkMatch(
                 text: String(lineMap.text[textRange]),
-                row: lineMap.targetRow,
-                range: rowStart..<rowEnd,
+                row: hit.row,
+                range: hit.range,
                 isExplicit: false,
                 rowRanges: rowRanges
             )
@@ -10229,13 +10172,13 @@ open class Terminal {
         let row: Int
         let col: Int
         let width: Int
+        let utf16Count: Int
     }
 
     private struct GhosttyImplicitLineMap: Sendable {
         let text: String
         let cells: [GhosttyImplicitCellRef]
-        let targetRow: Int
-        let targetCol: Int
+        let targetIndex: Int
     }
 
     private static let ghosttyImplicitURLSchemes = #"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:"#
@@ -10533,14 +10476,15 @@ open class Terminal {
                     GhosttyImplicitCellRef(
                         row: row,
                         col: col,
-                        width: max(1, Int(cell.width))
+                        width: max(1, Int(cell.width)),
+                        utf16Count: character.utf16.count
                     )
                 )
             }
         }
 
         // A target after the last character of its row has no text.
-        guard let targetIndex else {
+        guard var targetIndex else {
             return nil
         }
 
@@ -10556,6 +10500,7 @@ open class Terminal {
                 end += 1
             }
             cells = Array(cells[first..<end])
+            targetIndex -= first
             // Read the characters again. An offset into `text` is not a
             // cell index when a combining mark joined the character before
             // it.
@@ -10569,8 +10514,7 @@ open class Terminal {
         return GhosttyImplicitLineMap(
             text: text,
             cells: cells,
-            targetRow: targetRow,
-            targetCol: targetCol
+            targetIndex: targetIndex
         )
     }
 
