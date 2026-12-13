@@ -616,11 +616,17 @@ open class Terminal {
         }
     }
 
-    private func repairWideCellsForColumnRestrictedShift (row: Int)
-    {
-        let line = buffer.lines [row]
-        line.repairWideSeam(at: buffer.marginLeft)
-        line.repairWideSeam(at: buffer.marginRight + 1)
+    private func prepareForColumnShift(top: Int, bottom: Int) {
+        guard top <= bottom else { return }
+        // Wraps belong to whole rows. Even a scroll between interior
+        // margins breaks those wraps, so record both sides before copying.
+        buffer.separateRows(before: top)
+        for row in top...bottom {
+            buffer.separateRows(before: row + 1)
+            let line = buffer.lines[row]
+            line.repairWideSeam(at: buffer.marginLeft)
+            line.repairWideSeam(at: buffer.marginRight + 1)
+        }
     }
 
     // The current buffers
@@ -725,6 +731,12 @@ open class Terminal {
     
     /// Controls whether it is possible to set left and right margin modes
     var marginMode: Bool = false
+
+    // Enabling DECLRMM alone still moves complete rows, with their wrap
+    // history and glyphs. Only a narrower region requires a cell copy.
+    private var scrollsWholeRows: Bool {
+        !marginMode || (buffer.marginLeft == 0 && buffer.marginRight == cols - 1)
+    }
     
     var insertMode: Bool = false
 
@@ -4639,7 +4651,11 @@ open class Terminal {
         buffer.pendingWrap = false
         buffer.resetScreenEdgeWrapAfterCursorRow()
         
-        buffer.lines[buffer.y + buffer.yBase].insertPackedCells(
+        let row = buffer.y + buffer.yBase
+        // At the start of history an evicted prefix still has its wrap.
+        // Mark it before ICH moves its first cell past inserted blanks.
+        if row == 0 && buffer.x == 0 { buffer.separateRows(before: row) }
+        buffer.lines[row].insertPackedCells(
             pos: buffer.x, n: pars.count > 0 ? max(pars[0], 1) : 1,
             rightMargin: marginMode ? buffer.marginRight : cols - 1,
             fill: currentEraseBlankCell)
@@ -5100,7 +5116,7 @@ open class Terminal {
         line.repairWideSeam(at: end)
         line.replacePackedCells(start: start, end: end,
                                 fill: currentEraseBlankCell)
-        if clearWrap {
+        if clearWrap || (start == 0 && end > 0 && buffer.yBase + y == 0) {
             line.isWrapped = false
         }
         // As Ghostty's `cursorResetWrap` for EL: text that ends in erased
@@ -5164,7 +5180,7 @@ open class Terminal {
         let scrollBottomAbsolute = rows - 1 + buffer.yBase - scrollBottomRowsOffset + 1
         
         let eraseBlank = currentEraseBlankCell
-        if marginMode {
+        if !scrollsWholeRows {
             if buffer.x >= buffer.marginLeft && buffer.x <= buffer.marginRight {
                 let columnCount = buffer.marginRight-buffer.marginLeft+1
                 // Rows between the cursor and the bottom of the scroll region.
@@ -5172,9 +5188,7 @@ open class Terminal {
                 // so using the region's full height here walks past the last
                 // line of the buffer.
                 let rowCount = buffer.scrollBottom-buffer.y
-                for i in 0...rowCount {
-                    repairWideCellsForColumnRestrictedShift(row: row + i)
-                }
+                prepareForColumnShift(top: row, bottom: row + rowCount)
                 for _ in 0..<p {
 #if DEBUG
                     testingInsertLineIterations &+= 1
@@ -5195,6 +5209,7 @@ open class Terminal {
             }
         } else {
             let inserted = p
+            buffer.separateRowsForShift(top: row, bottom: scrollBottomAbsolute - 1, offset: inserted)
             for _ in 0..<p {
 #if DEBUG
                 testingInsertLineIterations &+= 1
@@ -5210,11 +5225,6 @@ open class Terminal {
 
             // Rows below the cursor moved down in place.
             selectionsAdjustForInPlaceScroll (top: row, bottom: scrollBottomAbsolute - 1, lines: -inserted)
-            let firstMovedRow = row + inserted < scrollBottomAbsolute
-                ? row + inserted : nil
-            hardenBidiLineShiftBoundaries(firstChangedRow: row,
-                                           firstMovedRow: firstMovedRow,
-                                           lastChangedRow: scrollBottomAbsolute - 1)
         }
         // this.maxRange();
         updateRange (startLine: buffer.y, endLine: buffer.scrollBottom)
@@ -7832,14 +7842,12 @@ open class Terminal {
         let p = min (max (pars.count == 0 ? 1 : pars [0], 1), rows)
         let defaultBlank = PackedCell()
 
-        if marginMode {
+        if !scrollsWholeRows {
             let row = buffer.scrollTop + buffer.yBase
 
             let columnCount = buffer.marginRight-buffer.marginLeft+1
             let rowCount = buffer.scrollBottom-buffer.scrollTop
-            for i in 0...rowCount {
-                repairWideCellsForColumnRestrictedShift(row: row + i)
-            }
+            prepareForColumnShift(top: row, bottom: row + rowCount)
             for _ in 0..<p {
                 for i in (0..<rowCount).reversed() {
                     let src = buffer.lines [row+i]
@@ -7854,6 +7862,9 @@ open class Terminal {
 
             selectionsInvalidateForColumnRestrictedScroll (top: row, bottom: row + rowCount, left: buffer.marginLeft, right: buffer.marginRight)
         } else {
+            let top = buffer.yBase + buffer.scrollTop
+            let bottom = buffer.yBase + buffer.scrollBottom
+            buffer.separateRowsForShift(top: top, bottom: bottom, offset: p)
             for _ in 0..<p {
                 buffer.lines.splice (start: buffer.yBase + buffer.scrollBottom, deleteCount: 1,
                                      items: [], change: { line in updateRange (line)})
@@ -7862,8 +7873,6 @@ open class Terminal {
                                      change: { line in updateRange (line) })
             }
 
-            let top = buffer.yBase + buffer.scrollTop
-            let bottom = buffer.yBase + buffer.scrollBottom
             selectionsAdjustForInPlaceScroll (top: top, bottom: bottom, lines: -p)
         }
         if hasKittyPlacements {
@@ -7874,7 +7883,6 @@ open class Terminal {
                 right: marginMode ? buffer.marginRight : cols - 1,
                 delta: p)
         }
-        hardenBidiScrollBoundaries(insertedAtTop: true, count: p)
         // this.maxRange();
         refreshScrolledRegion(top: buffer.scrollTop, bottom: buffer.scrollBottom, canBlit: false)
     }
@@ -7892,8 +7900,7 @@ open class Terminal {
         // tmux scrolls a burst of output with one CSI n S (with DECLRMM on but
         // full-width margins), so dropping these lines left gaps in the
         // scrollback of an attached client.
-        let fullWidth = !marginMode || (buffer.marginLeft == 0 && buffer.marginRight == cols - 1)
-        if fullWidth && buffer.hasScrollback && buffer.scrollTop == 0 {
+        if scrollsWholeRows && buffer.hasScrollback && buffer.scrollTop == 0 {
             // xterm limits the count to the height of the scroll region
             // (xtermScroll in util.c). Without this limit, a large SU, which
             // some programs send to clear the screen, would also push blank
@@ -7905,14 +7912,12 @@ open class Terminal {
             return
         }
 
-        if marginMode {
+        if !scrollsWholeRows {
             let row = buffer.scrollTop + buffer.yBase
 
             let columnCount = buffer.marginRight-buffer.marginLeft+1
             let rowCount = buffer.scrollBottom-buffer.scrollTop
-            for i in 0...rowCount {
-                repairWideCellsForColumnRestrictedShift(row: row + i)
-            }
+            prepareForColumnShift(top: row, bottom: row + rowCount)
             for _ in 0..<p {
                 for i in 0..<(rowCount) {
                     let src = buffer.lines [row+i+1]
@@ -7927,6 +7932,9 @@ open class Terminal {
 
             selectionsInvalidateForColumnRestrictedScroll (top: row, bottom: row + rowCount, left: buffer.marginLeft, right: buffer.marginRight)
         } else {
+            let top = buffer.yBase + buffer.scrollTop
+            let bottom = buffer.yBase + buffer.scrollBottom
+            buffer.separateRowsForShift(top: top, bottom: bottom, offset: -p)
             for _ in 0..<p {
                 buffer.lines.splice (start: buffer.yBase + buffer.scrollTop, deleteCount: 1,
                                      items: [], change: { line in updateRange (line)})
@@ -7935,8 +7943,6 @@ open class Terminal {
                                      change: { line in updateRange (line) })
             }
 
-            let top = buffer.yBase + buffer.scrollTop
-            let bottom = buffer.yBase + buffer.scrollBottom
             selectionsAdjustForInPlaceScroll (top: top, bottom: bottom, lines: p)
         }
         if hasKittyPlacements {
@@ -7947,46 +7953,8 @@ open class Terminal {
                 right: marginMode ? buffer.marginRight : cols - 1,
                 delta: -p)
         }
-        hardenBidiScrollBoundaries(insertedAtTop: false, count: p)
         // this.maxRange();
         refreshScrolledRegion(top: buffer.scrollTop, bottom: buffer.scrollBottom, canBlit: false)
-    }
-
-    private func hardenBidiScrollBoundaries(insertedAtTop: Bool, count: Int) {
-        let top = buffer.yBase + buffer.scrollTop
-        let bottom = buffer.yBase + buffer.scrollBottom
-        guard top >= 0, top < buffer.lines.count else {
-            return
-        }
-        buffer.lines[top].isWrapped = false
-        let regionHeight = bottom - top + 1
-        if insertedAtTop, count < regionHeight {
-            let firstMovedRow = top + count
-            if firstMovedRow < buffer.lines.count {
-                buffer.lines[firstMovedRow].isWrapped = false
-            }
-        }
-        if bottom + 1 < buffer.lines.count {
-            buffer.lines[bottom + 1].isWrapped = false
-        }
-    }
-
-    /// Line insertion and deletion preserve the state stored with moved rows,
-    /// but they change which rows are adjacent. Break each new seam so a moved
-    /// continuation row cannot attach to a blank or unrelated row.
-    private func hardenBidiLineShiftBoundaries(firstChangedRow: Int,
-                                                firstMovedRow: Int?,
-                                                lastChangedRow: Int) {
-        if firstChangedRow >= 0, firstChangedRow < buffer.lines.count {
-            buffer.lines[firstChangedRow].isWrapped = false
-        }
-        if let firstMovedRow,
-           firstMovedRow >= 0, firstMovedRow < buffer.lines.count {
-            buffer.lines[firstMovedRow].isWrapped = false
-        }
-        if lastChangedRow + 1 < buffer.lines.count {
-            buffer.lines[lastChangedRow + 1].isWrapped = false
-        }
     }
 
     //
@@ -8033,7 +8001,7 @@ open class Terminal {
         j = rows - 1 + buffer.yBase - j
         let eraseBlank = currentEraseBlankCell
         
-        if marginMode {
+        if !scrollsWholeRows {
             // The non-margin branch below only acts when the cursor is inside
             // the vertical scroll region; this branch has to agree with it.
             if buffer.x >= buffer.marginLeft && buffer.x <= buffer.marginRight,
@@ -8042,9 +8010,7 @@ open class Terminal {
                 // Rows between the cursor and the bottom of the scroll region;
                 // see the matching comment in cmdInsertLines.
                 let rowCount = buffer.scrollBottom-buffer.y
-                for i in 0...rowCount {
-                    repairWideCellsForColumnRestrictedShift(row: row + i)
-                }
+                prepareForColumnShift(top: row, bottom: row + rowCount)
                 for _ in 0..<p {
                     for i in 0..<(rowCount) {
                         let src = buffer.lines [row+i+1]
@@ -8062,6 +8028,7 @@ open class Terminal {
             }
         } else {
             if buffer.y >= buffer.scrollTop && buffer.y <= buffer.scrollBottom {
+                buffer.separateRowsForShift(top: row, bottom: j, offset: -p)
                 for _ in 0..<p {
                     // test: echo -e '\e[44m\e[1M\e[0m'
                     // blankLine(true) - xterm/linux behavior
@@ -8073,9 +8040,6 @@ open class Terminal {
 
                 // Rows below the cursor moved up in place.
                 selectionsAdjustForInPlaceScroll (top: row, bottom: j, lines: p)
-                hardenBidiLineShiftBoundaries(firstChangedRow: row,
-                                               firstMovedRow: nil,
-                                               lastChangedRow: j)
             }
         }
         
@@ -8726,8 +8690,12 @@ open class Terminal {
         cursorStartsNewGrapheme = true
         let n = min (max (count, 1), rightMargin - at + 1)
 
-        for y in buffer.scrollTop...buffer.scrollBottom {
-            let line = buffer.lines [buffer.yBase + y]
+        let top = buffer.yBase + buffer.scrollTop
+        let bottom = buffer.yBase + buffer.scrollBottom
+        buffer.separateRows(before: top)
+        for row in top...bottom {
+            buffer.separateRows(before: row + 1)
+            let line = buffer.lines[row]
             if toLeft {
                 line.deletePackedCells(pos: at, n: n, rightMargin: rightMargin,
                                        fill: currentEraseBlankCell)
@@ -8735,12 +8703,6 @@ open class Terminal {
                 line.insertPackedCells(pos: at, n: n, rightMargin: rightMargin,
                                        fill: currentEraseBlankCell)
             }
-            line.isWrapped = false
-        }
-        // The row below the region must not continue a row that moved.
-        let below = buffer.yBase + buffer.scrollBottom + 1
-        if below < buffer.lines.count {
-            buffer.lines [below].isWrapped = false
         }
         updateRange (startLine: buffer.scrollTop, endLine: buffer.scrollBottom)
     }
@@ -8831,7 +8793,7 @@ open class Terminal {
                          lines: borrowing CircularBufferLineList,
                          wrapCause: BufferLine.WrapCause)
     {
-        let isWrapped = wrapCause != .none
+        let isWrapped = wrapCause.joinsPrevious
         // The steady-state normal-screen case only rotates one full scrollback
         // ring and clears the recycled row. Keep it out of the general region
         // path below, which also handles margins, selections, images, viewport
@@ -8894,7 +8856,7 @@ open class Terminal {
                                scrollTop: Int, scrollBottom: Int,
                                topRow: Int, bottomRow: Int)
     {
-        let isWrapped = wrapCause != .none
+        let isWrapped = wrapCause.joinsPrevious
         let screenEdge = wrapCause == .screenEdge
         let bMarginLeft = buffer.marginLeft
         let bMarginRight = buffer.marginRight
@@ -8917,6 +8879,7 @@ open class Terminal {
         let hasNarrowMargins = marginMode && (bMarginLeft > 0 || bMarginRight < _cols - 1)
         if hasNarrowMargins {
             kittyInPlaceScroll = true
+            prepareForColumnShift(top: topRow, bottom: bottomRow)
             let scrollRegionHeight = bottomRow - topRow + 1
             let columnCount = bMarginRight - bMarginLeft + 1
             // Shift content up within the margin columns only.
@@ -8971,6 +8934,7 @@ open class Terminal {
                     lines.push(newLine)
                 }
             } else {
+                buffer.separateRows(before: bottomRow + 1)
                 let newLine = buffer.getBlankLine(packedBlank: eraseBlank,
                                                   isWrapped: isWrapped,
                                                   bidiState: newLineState)
@@ -9014,6 +8978,7 @@ open class Terminal {
                 return
             }
 
+            buffer.separateRowsForShift(top: topRow, bottom: bottomRow, offset: -1)
             if !lines.shiftUpAndRecycle(owner: buffer, top: topRow, bottom: bottomRow,
                                         clearCell: eraseBlank,
                                         wrapCause: wrapCause,
@@ -9067,9 +9032,10 @@ open class Terminal {
                                          topRow: Int, bottomRow: Int,
                                          wrapCause: BufferLine.WrapCause)
     {
-        let newLineState = wrapCause != .none
+        let newLineState = wrapCause.joinsPrevious
             ? lines[bottomRow].bidiState
             : _currentBidiState
+        buffer.separateRowsForShift(top: topRow, bottom: bottomRow, offset: -1)
         if !lines.shiftUpAndRecycle(owner: buffer, top: topRow, bottom: bottomRow,
                                     clearCell: currentEraseBlankCell,
                                     wrapCause: wrapCause,
@@ -9772,10 +9738,9 @@ open class Terminal {
                     return
                 }
 
-                let hasNarrowMargins = marginMode && (buffer.marginLeft > 0 || buffer.marginRight < cols - 1)
-
-                if hasNarrowMargins {
+                if !scrollsWholeRows {
                     // Do in-place reverse scrolling within margin columns only
+                    prepareForColumnShift(top: topRow, bottom: bottomRow)
                     let scrollRegionHeight = bottomRow - topRow + 1
                     let columnCount = buffer.marginRight - buffer.marginLeft + 1
                     let eraseBlank = currentEraseBlankCell
@@ -9802,6 +9767,7 @@ open class Terminal {
                 } else {
                     // Full-width scrolling - use original shiftElements approach
                     let scrollRegionHeight = buffer.scrollBottom - buffer.scrollTop
+                    buffer.separateRowsForShift(top: topRow, bottom: bottomRow, offset: 1)
                     if !buffer.lines.shiftElements (start: topRow, count: scrollRegionHeight, offset: 1) {
                         print ("Assertion on reverseIndex, state was: y=\(buffer.y) scrollTop=\(buffer.scrollTop)  yDisp=\(buffer.yDisp) linesTop=\(buffer.linesTop) isAlternate=\(isCurrentBufferAlternate)")
                     }
@@ -10111,7 +10077,7 @@ open class Terminal {
 #if DEBUG
             testingImplicitLinkCandidates &+= 1
 #endif
-            if includingClippedText && !lineMap.hasBoundaries(for: textRange) { return nil }
+            guard lineMap.hasBoundaries(for: textRange) else { return nil }
             let matchStart = lineMap.text.textInputValidUTF16Offset(match.range.lowerBound, rounding: .backward)
             var offset = 0
             var rowRanges: [LinkMatch.RowRange] = []
@@ -10196,8 +10162,14 @@ open class Terminal {
                 guard let next = text[match.upperBound...].unicodeScalars.first else { return false }
                 // A space terminates a URL, but can be part of a file name.
                 if next == " " {
-                    guard Terminal.ghosttyImplicitSchemeRegex?.firstMatch(
-                        in: text, options: .anchored, range: NSRange(match, in: text)) != nil else { return false }
+                    let isURL = Terminal.ghosttyImplicitSchemeRegex?.firstMatch(
+                        in: text, options: .anchored, range: NSRange(match, in: text)) != nil
+                    let rest = NSRange(match.upperBound..<text.endIndex, in: text)
+                    // The path grammar allows single spaces inside names.
+                    // A wider gap separates fresh text from a leftover suffix.
+                    guard isURL || text[match.upperBound...].hasPrefix("  ") ||
+                        Terminal.ghosttyImplicitPathBoundaryRegex?.firstMatch(
+                        in: text, options: .anchored, range: rest) != nil else { return false }
                 } else if !"\"')]>".unicodeScalars.contains(next) {
                     return false
                 }
@@ -10205,8 +10177,9 @@ open class Terminal {
             guard missingPrefix else { return true }
             guard let previous = text[..<match.lowerBound].unicodeScalars.last else { return false }
             if previous != " " { return "\"'([<".unicodeScalars.contains(previous) }
-            return Terminal.ghosttyImplicitDirectPrefixRegex?.firstMatch(
-                in: text, options: .anchored, range: NSRange(match, in: text)) != nil
+            let space = text.unicodeScalars.index(before: match.lowerBound)
+            return Terminal.ghosttyImplicitPathBoundaryRegex?.firstMatch(
+                in: text, options: .anchored, range: NSRange(space..<match.upperBound, in: text)) != nil
         }
     }
 
@@ -10214,6 +10187,11 @@ open class Terminal {
     private static let ghosttyImplicitPathCharacters = #"[\w\-.~:\/?#@!$&*+;=%]"#
 
     private static let ghosttyImplicitSchemeRegex = try? NSRegularExpression(pattern: ghosttyImplicitURLSchemes)
+    // These prefixes after a space start another destination. Keep the
+    // clipping check and the space-containing file grammar in agreement.
+    private static let ghosttyImplicitNextPath = #"(?:\w+://|\.{0,2}/|~/)"#
+    private static let ghosttyImplicitPathBoundaryRegex = try? NSRegularExpression(
+        pattern: " " + ghosttyImplicitNextPath)
     private static let ghosttyImplicitDirectPrefixRegex = try? NSRegularExpression(
         pattern: ghosttyImplicitURLSchemes + #"|\.\.?/|(?<!\w)~/|(?<![\w~/])/(?!/)"#)
     private static let ghosttyImplicitPathTokenRegex = try? NSRegularExpression(
@@ -10349,8 +10327,9 @@ open class Terminal {
         let noTrailingColon = #"(?<!:)"#
         let dottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.)"#
         let nonDottedPathLookahead = #"(?![\w\-.~:\/?#@!$&*+;=%]*\.)"#
-        let dottedPathSpaceSegments = #"(?:(?<!:) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]*[\/.])*"#
-        let anyPathSpaceSegments = #"(?:(?<!:) (?!\w+:\/\/)(?!\.{0,2}\/)(?!~\/)[\w\-.~:\/?#@!$&*+;=%]+)*"#
+        let pathSpace = #"(?<!:) (?!\#(ghosttyImplicitNextPath))"#
+        let dottedPathSpaceSegments = #"(?:\#(pathSpace)\#(pathChars)*[\/.])*"#
+        let anyPathSpaceSegments = #"(?:\#(pathSpace)\#(pathChars)+)*"#
 
         // The body used to be `(?:IPV6|CHARS+SUFFIX?)+`: a `+` nested directly inside a `+`, so a
         // run of N body characters could be split across iterations in exponentially many ways.
@@ -10492,7 +10471,7 @@ open class Terminal {
         for row in startRow...endRow {
             let line = sourceLine(row)
             let limit = min(columnLimit, line.getTrimmedLength())
-            let checkCuts = includingClippedText && !line.truncatedAfter.isEmpty
+            let checkCuts = !line.truncatedAfter.isEmpty
             var col = 0
             while col < limit {
                 defer { col += 1 }
@@ -10511,8 +10490,12 @@ open class Terminal {
                 text.append(value)
                 roles.append(role)
                 let width = max(1, Int(cell.width))
-                if checkCuts && (col..<(col + width)).contains(where: line.truncatedAfter.contains) {
-                    cuts.insert(cells.count + 1)
+                if checkCuts {
+                    for column in col..<(col + width) {
+                        if let cut = line.truncatedAfter[column], includingClippedText || cut == .separated {
+                            cuts.insert(cells.count + 1)
+                        }
+                    }
                 }
                 cells.append(
                     GhosttyImplicitCellRef(
@@ -10530,11 +10513,26 @@ open class Terminal {
             return nil
         }
 
-        // A soft wrap can also come from an erase or internal margin.
-        // Only an eviction or an actual cut makes a boundary uncertain.
-        var missingPrefix = buffer.lines[startRow].isWrapped &&
-            (startRow == 0 || !sourceLine(startRow - 1).truncatedAfter.isEmpty)
-        var missingSuffix = false
+        // An erase or reflow can demote a full-width wrap to a soft
+        // seam. Avoid opening either fragment as a new destination.
+        func ambiguousSeam(before row: Int) -> Bool {
+            guard includingClippedText, row > 0, row < buffer.lines.count else { return false }
+            let next = buffer.lines[row]
+            guard next.wrapCause == .soft, next.getTrimmedLength() > 0 else { return false }
+            return next.followsFullRow(sourceLine(row - 1), columns: cols)
+        }
+        let firstLine = buffer.lines[startRow]
+        // Eviction can leave a continuation at the start of the ring even
+        // when there was no explicit row shift to mark its missing prefix.
+        var missingPrefix = firstLine.wrapCause == .lostPrefix
+        if firstLine.isWrapped {
+            if startRow == 0 {
+                missingPrefix = true
+            } else if includingClippedText {
+                missingPrefix = !sourceLine(startRow - 1).truncatedAfter.isEmpty || ambiguousSeam(before: startRow)
+            }
+        }
+        var missingSuffix = ambiguousSeam(before: endRow + 1)
         if !hasOneRole || !cuts.isEmpty {
             // Keep the target's role and stop at any text lost to resizing,
             // even if reflow put both sides of a cut on the same row.
@@ -10548,7 +10546,7 @@ open class Terminal {
                 end += 1
             }
             if first > 0 { missingPrefix = cuts.contains(first) }
-            missingSuffix = cuts.contains(end)
+            missingSuffix = cuts.contains(end) || (end == roles.count && missingSuffix)
             cells = Array(cells[first..<end])
             targetIndex -= first
             // Read the characters again. An offset into `text` is not a
