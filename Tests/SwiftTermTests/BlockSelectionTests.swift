@@ -48,6 +48,16 @@ final class BlockSelectionTests: TerminalDelegate {
         #expect(selection.selectedColumnsRange(row: 1, cols: 12) == 2..<5)
     }
 
+    @Test func extendingABlockByCellPreservesItsShape() {
+        let (terminal, selection) = makeTerminal(cols: 10, text: "0123456789\r\nabcdefghij")
+        selection.startBlockSelection(bufferPosition: Position(col: 2, row: 0))
+        #expect(terminal.updateSelection(selection, action: 1, column: 4, row: 1))
+        #expect(selection.isBlock)
+        #expect(terminal.selectionText(selection) == "234\ncde")
+        let spans = terminal.selectionState(selection).spans
+        #expect(spans.map { $0.startColumn..<$0.endColumn } == [2..<5, 2..<5])
+    }
+
     @Test func streamDragStillReadsInOrder() {
         let (_, selection) = makeTerminal(text: "0123456789\r\nabcdefghij\r\nABCDEFGHIJ")
 

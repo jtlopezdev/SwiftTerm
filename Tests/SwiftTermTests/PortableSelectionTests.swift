@@ -20,7 +20,14 @@ final class PortableSelectionTests: XCTestCase, TerminalDelegate {
     }
 
     func testLastCellAndExclusiveEnd() {
-        let (terminal, selection) = makeTerminal()
+        for exclusiveEnd in [true, false] {
+            checkLastCell(exclusiveEnd: exclusiveEnd)
+        }
+    }
+
+    private func checkLastCell(exclusiveEnd: Bool) {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 10, rows: 3))
+        let selection = SelectionService(terminal: terminal, exclusiveEnd: exclusiveEnd)
         feed("0123456789", into: terminal, selection: selection)
         XCTAssertTrue(terminal.updateSelection(selection, action: 0, column: 9, row: 0))
         XCTAssertEqual(terminal.selectionText(selection), "9")
@@ -33,8 +40,10 @@ final class PortableSelectionTests: XCTestCase, TerminalDelegate {
         XCTAssertEqual(terminal.selectionText(selection), "89")
         terminal.updateSelection(selection, action: 1, column: 7, row: 0)
         XCTAssertEqual(terminal.selectionText(selection), "78")
+        XCTAssertEqual(terminal.selectionState(selection).spans.first?.endColumn, 9)
         terminal.updateSelection(selection, action: 1, column: 9, row: 0)
         XCTAssertEqual(terminal.selectionText(selection), "89")
+        XCTAssertEqual(selection.exclusiveEnd, exclusiveEnd)
     }
 
     func testWideCombiningAndEmojiCells() {

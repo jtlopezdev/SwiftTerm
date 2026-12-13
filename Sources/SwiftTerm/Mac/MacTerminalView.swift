@@ -3728,7 +3728,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
                 selection.active ? TerminalAccessibilitySelection(
                     firstBufferRow: buffer.linesTop, columns: snapshot.dimensions.cols,
                     start: selection.start, end: selection.end, isBlock: selection.isBlock,
-                    exclusiveEnd: selection.exclusiveEnd) : nil
+                    exclusiveEnd: selection.hasExclusiveEnd) : nil
             }
             let layouts = includeLayout ? accessibilityLayouts(for: snapshot, in: terminal) : []
             return AccessibilityViewport(snapshot: snapshot, cursorVisible: !terminal.cursorHidden,

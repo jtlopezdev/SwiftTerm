@@ -592,7 +592,7 @@ struct SnapshotSelectionResolver {
         guard style.selectionActive else { return nil }
         return SelectionService.selectedColumns(
             row: row, cols: cols, start: style.selectionStart, end: style.selectionEnd,
-            block: style.selectionIsBlock, exclusiveEnd: false)
+            block: style.selectionIsBlock, exclusiveEnd: style.selectionExclusiveEnd)
     }
 }
 
@@ -3189,6 +3189,7 @@ extension TerminalView {
             selectionStart: selection?.start ?? Position(col: 0, row: 0),
             selectionEnd: selection?.end ?? Position(col: 0, row: 0),
             selectionIsBlock: selection?.isBlock == true,
+            selectionExclusiveEnd: selection?.hasExclusiveEnd == true,
             linkHighlightRange: linkHighlightRange,
             linkHighlightMode: linkHighlightMode,
             commandActive: commandActive,

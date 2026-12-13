@@ -219,11 +219,10 @@ final class SearchService {
             return position
         }
         let cols = max(terminal.cols, 1)
-        let linearStart = position.row * cols + position.col
-        let linearEnd = linearStart + cells
-        let newRow = linearEnd / cols
-        let newCol = linearEnd % cols
-        return Position(col: newCol, row: newRow)
+        // Keep the exclusive end on the last matched row. Column zero of
+        // the next row would also select the intervening hard line break.
+        let lastCell = position.col + cells - 1
+        return Position(col: lastCell % cols + 1, row: position.row + lastCell / cols)
     }
 }
 

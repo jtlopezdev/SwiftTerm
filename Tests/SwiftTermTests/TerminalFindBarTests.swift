@@ -64,6 +64,119 @@ struct TerminalFindBarTests {
     }
 
     @MainActor
+    @Test(arguments: [-1, 0, 1])
+    func wrappedMatchStopsAtItsLastCell(offset: Int) throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let columns = view.terminalDimensions.cols
+        let needle = String(repeating: "a", count: 2 * columns + offset - 1) + "z"
+        let line = needle + (offset == -1 ? "!" : "")
+        view.feed(text: line + "\r\nnext")
+        try #require(wait { (view.accessibilityValue() as? String)?.contains("next") == true })
+
+        try #require(view.findNext(needle))
+        #expect(view.getSelection() == needle)
+        #expect(view.accessibilitySelectedText() == needle)
+        #expect(view.accessibilitySelectedTextRange() == NSRange(location: 0, length: needle.utf16.count))
+        let highlights = try selectedColumns(in: view)
+        #expect(highlights == [0..<columns, 0..<(columns + min(0, offset)), offset > 0 ? 0..<1 : nil])
+    }
+
+    @MainActor
+    private func selectedColumns(in view: TerminalView) throws -> [Range<Int>?] {
+        let state = FrameViewState(view: view)
+        _ = try #require(view.prepareFrame(viewState: state))
+        var ranges: [Range<Int>?] = []
+        view.withSnapshotForDrawing(viewState: state) { _, context in
+            ranges = (0..<3).map { context.selection.columns(forRow: $0) }
+        }
+        return ranges
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func extendingBeforeAMatchKeepsItsExactEnd(aroundPivot: Bool) throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let columns = view.terminalDimensions.cols
+        let needle = String(repeating: "x", count: columns - 1)
+        let after = String(repeating: "a", count: columns - 1) + "?"
+        view.feed(text: "before\r\n" + needle + "!\r\n" + after)
+        try #require(wait { view.visibleRowsText(2..<3) == [after] })
+        try #require(view.findNext(needle))
+        view.withTerminal { _ in
+            if aroundPivot {
+                view.selection.pivot = view.selection.end
+                view.selection.pivotExtend(bufferPosition: view.selection.end)
+                view.selection.pivotExtend(row: 2, col: columns - 1)
+            } else {
+                view.selection.shiftExtend(row: 0, col: 0)
+                view.selection.dragExtend(bufferPosition: view.selection.start)
+                view.selection.dragExtend(row: 2, col: columns - 1)
+            }
+        }
+        #expect(view.getSelection() == "!\n" + after)
+        #expect(view.accessibilitySelectedText() == "!\n" + after)
+        let forwards = try selectedColumns(in: view)
+        #expect(forwards == [nil, (columns - 1)..<columns, 0..<columns])
+
+        view.withTerminal { _ in
+            if aroundPivot {
+                view.selection.pivotExtend(row: 0, col: 0)
+            } else {
+                view.selection.dragExtend(row: 0, col: 1)
+            }
+        }
+        let text = (aroundPivot ? "before\n" : "efore\n") + needle
+        #expect(view.getSelection() == text)
+        #expect(view.accessibilitySelectedText() == text)
+        let highlights = try selectedColumns(in: view)
+        #expect(highlights[1] == 0..<(columns - 1))
+
+        // The same final column reached by a pointer must include the '!'.
+        if aroundPivot {
+            view.setSelectionRange(start: Position(col: 0, row: 0),
+                                   end: Position(col: columns - 1, row: 1))
+        } else {
+            view.withTerminal { _ in
+                view.selection.shiftExtend(row: 2, col: 0)
+                view.selection.dragExtend(row: 1, col: columns - 1)
+            }
+        }
+        #expect(view.getSelection() == text + "!")
+        #expect(view.accessibilitySelectedText() == text + "!")
+        let changed = try selectedColumns(in: view)
+        #expect(changed[1] == 0..<columns)
+    }
+
+    @MainActor
+    @Test func matchMayEndAtTheFinalBufferCell() throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let size = view.terminalDimensions
+        let rows = size.rows
+        let needle = String(repeating: "x", count: size.cols - 1) + "z"
+        view.feed(text: String(repeating: "\r\n", count: rows - 1) + needle)
+        try #require(wait { view.visibleRowsText((rows - 1)..<rows) == [needle] })
+        try #require(view.findNext(needle))
+        #expect(view.getSelection() == needle)
+        #expect(view.accessibilitySelectedText() == needle)
+    }
+
+    @MainActor
+    @Test(arguments: ["", "\r\n"])
+    func adjacentFullRowsCanBeFoundInBothDirections(separator: String) throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let needle = String(repeating: "x", count: view.terminalDimensions.cols - 1) + "z"
+        view.feed(text: needle + separator + needle + "\r\ndone")
+        try #require(wait { view.visibleRowsText(2..<3) == ["done"] })
+        for (forward, index) in [(true, 1), (true, 2), (true, 1), (false, 2), (false, 1)] {
+            let found = forward ? view.findNext(needle) : view.findPrevious(needle)
+            try #require(found)
+            #expect(view.searchMatchSummary(needle).index == index)
+            #expect(view.getSelection() == needle)
+            #expect(view.accessibilitySelectedText() == needle)
+        }
+    }
+
+    @MainActor
     @Test func theProvidedBarIsShownAndDrivesTheSearch() throws {
         let bar = FakeFindBar()
         let view = try makeView(with: bar)
