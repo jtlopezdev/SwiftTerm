@@ -161,7 +161,7 @@ final class TerminalSnapshot {
         /// Retains only the source's immutable identity token. This prevents
         /// ABA address reuse without carrying the mutable terminal line into
         /// the render owner.
-        private var sourceIdentityToken: BufferLine.RenderIdentity?
+        private(set) var sourceIdentityToken: BufferLine.RenderIdentity?
         var sourceIdentity: ObjectIdentifier? {
             sourceIdentityToken.map { ObjectIdentifier($0) }
         }

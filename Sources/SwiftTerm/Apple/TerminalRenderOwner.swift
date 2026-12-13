@@ -894,6 +894,15 @@ final class TerminalRenderOwner: Sendable {
         }
     }
 
+#if os(macOS)
+    @MainActor
+    func linkFrame() -> TerminalLinkFrame? {
+        withRenderState { _ in
+            currentSession().map { TerminalLinkFrame($0.snapshot) }
+        }
+    }
+#endif
+
     func inspection () -> TerminalRenderSnapshotInspection {
         withRenderState { _ in
             guard let snapshot = currentSession()?.snapshot else {

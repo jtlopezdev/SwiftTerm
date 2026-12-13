@@ -1,6 +1,42 @@
 #if os(macOS) && !SWIFTTERM_EMBEDDED
 import AppKit
 
+/// Retain immutable row identities and positions, never mutable render rows.
+/// The terminal can receive more output before the renderer takes another frame.
+struct TerminalLinkFrame {
+    private struct Row {
+        let identity: BufferLine.RenderIdentity?
+        let generation: UInt64
+        let visualColumns: [Int]?
+    }
+
+    private let columns: Int
+    private let rows: [Row]
+
+    init(_ snapshot: TerminalSnapshot) {
+        columns = snapshot.cols
+        rows = snapshot.rows.prefix(snapshot.rowCount).map {
+            Row(identity: $0.sourceIdentityToken, generation: $0.sourceGeneration,
+                visualColumns: $0.bidiLayout?.logicalToVisualCol)
+        }
+    }
+
+    func contains(_ range: Range<Int>, row: Int, in buffer: Buffer) -> Bool {
+        let index = row - buffer.yDisp
+        guard columns == buffer.cols, rows.indices.contains(index), index < buffer.rows else { return false }
+        let source = rows[index]
+        let line = buffer.lines[row]
+        guard source.identity === line.renderIdentity, source.generation == line.generation,
+              range.upperBound <= min(line.count, columns) else { return false }
+        guard line.renderMode != .single else { return true }
+        // Both halves of double-height lines are also double-width. Columns
+        // are scaled after BiDi layout, so a logical prefix can be clipped.
+        let limit = columns / 2
+        guard let visual = source.visualColumns else { return range.upperBound <= limit }
+        return range.allSatisfy { visual.indices.contains($0) && (0..<limit).contains(visual[$0]) }
+    }
+}
+
 extension TerminalView {
     /// True when a stream selection lies inside one visible OSC 8 label or detected link.
     /// This checks the cells, without asking the delegate to open anything.
@@ -17,7 +53,9 @@ extension TerminalView {
     }
 
     private func selectedLink() -> (link: String, params: [String: String], isExplicit: Bool)? {
-        withTerminal { terminal in
+        // Never enter the render owner from inside the terminal lock.
+        guard let frame = renderOwner.linkFrame() else { return nil }
+        return withTerminal { terminal in
             // While a frame is frozen the buffer can already contain a different destination.
             guard !terminal.synchronizedOutputActive,
                   let selection, selection.active, !selection.isBlock else { return nil }
@@ -26,7 +64,7 @@ extension TerminalView {
             let lines = terminal.displayBuffer.lines
             guard first >= 0, last < lines.count,
                   (first..<last).allSatisfy({ row in
-                      lines[row + 1].isScreenEdgeWrapped && !lines[row].hasTextBeyond(linkWidth(of: lines[row]))
+                      lines[row + 1].isScreenEdgeWrapped && !lines[row].hasTextBeyond(terminal.cols)
                   }),
                   let columns = selection.selectedColumnsRange(row: first, cols: terminal.cols)
             else { return nil }
@@ -42,9 +80,9 @@ extension TerminalView {
             else { return nil }
             if match.isExplicit {
                 guard let payload = payloadStringLocked(at: hit),
-                      selectsLabelLocked(payload, rows: rows) else { return nil }
+                      selectsLabelLocked(payload, rows: rows, frame: frame) else { return nil }
             } else {
-                guard selectsDetectedLinkLocked(match, rows: rows) else { return nil }
+                guard selectsDetectedLinkLocked(match, rows: rows, frame: frame) else { return nil }
             }
             return resolvedLinkLocked(match: match, at: hit)
         }
@@ -52,11 +90,12 @@ extension TerminalView {
 
     // An explicit label has one match per physical row. Require the same
     // OSC 8 payload (including parameters) across each boundary.
-    private func selectsLabelLocked(_ payload: String, rows: ClosedRange<Int>) -> Bool {
+    private func selectsLabelLocked(_ payload: String, rows: ClosedRange<Int>, frame: TerminalLinkFrame) -> Bool {
         terminal.terminalLock.preconditionLocked()
         return rows.allSatisfy { row in
             let line = terminal.displayBuffer.lines[row]
-            guard let columns = linkColumnsLocked(row: row) else { return false }
+            guard let columns = linkColumnsLocked(row: row),
+                  frame.contains(columns, row: row, in: terminal.displayBuffer) else { return false }
             let hit = Position(col: columns.lowerBound, row: row)
             // Canonically equivalent Unicode paths can address different resources.
             guard let label = payloadStringLocked(at: hit), label.utf8.elementsEqual(payload.utf8),
@@ -68,25 +107,21 @@ extension TerminalView {
 
     // Resolve a wrapped URL or path only once. Check the whole destination,
     // including any unselected suffix, for concealed text or embedded links.
-    private func selectsDetectedLinkLocked(_ match: Terminal.LinkMatch, rows: ClosedRange<Int>) -> Bool {
+    private func selectsDetectedLinkLocked(_ match: Terminal.LinkMatch, rows: ClosedRange<Int>,
+                                           frame: TerminalLinkFrame) -> Bool {
         terminal.terminalLock.preconditionLocked()
         guard let start = match.rowRanges.first?.row, let end = match.rowRanges.last?.row,
               match.rowRanges.count == end - start + 1,
               start <= rows.lowerBound, end >= rows.upperBound else { return false }
         return match.rowRanges.allSatisfy { part in
             let line = terminal.displayBuffer.lines[part.row]
-            guard part.range.upperBound <= linkWidth(of: line) else { return false }
+            guard frame.contains(part.range, row: part.row, in: terminal.displayBuffer) else { return false }
             if rows.contains(part.row) {
                 guard let columns = linkColumnsLocked(row: part.row),
                       columns.clamped(to: part.range) == columns else { return false }
             }
             return part.range.allSatisfy { isPlainLinkCell(in: line, column: $0) }
         }
-    }
-
-    // DEC double-width and both halves of double-height rows use two cell widths.
-    private func linkWidth(of line: BufferLine) -> Int {
-        min(line.count, line.renderMode == .single ? terminal.cols : terminal.cols / 2)
     }
 
     private func isPlainLinkCell(in line: BufferLine, column: Int) -> Bool {
@@ -100,7 +135,7 @@ extension TerminalView {
         terminal.terminalLock.preconditionLocked()
         let line = terminal.displayBuffer.lines[row]
         guard let columns = selectedColumnsRange(row: row, cols: terminal.cols),
-              columns.upperBound <= linkWidth(of: line) else { return nil }
+              columns.upperBound <= line.count else { return nil }
         guard row + 1 < terminal.displayBuffer.lines.count, columns.upperBound == terminal.cols,
               terminal.displayBuffer.lines[row + 1].isScreenEdgeWrapped else { return columns }
         let end = min(columns.upperBound, line.getTrimmedLength())

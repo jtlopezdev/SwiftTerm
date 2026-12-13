@@ -10,6 +10,11 @@ struct MacSelectedLinkTests {
     private final class Probe: LocalProcessTerminalView {
         var requests: [TerminalLinkRequest] = []
 
+        func render(_ text: String) {
+            feed(text: text)
+            frameTick()
+        }
+
         override func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
             #expect(!source.terminal.terminalLock.isLockedByCurrentThread)
             requests.append(request)
@@ -18,7 +23,7 @@ struct MacSelectedLinkTests {
 
     private func pane(_ text: String) -> Probe {
         let view = Probe(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
-        view.feed(text: text)
+        view.render(text)
         return view
     }
 
@@ -87,19 +92,19 @@ struct MacSelectedLinkTests {
     func aLinkMustFitTheRenderedColumnsOfAScaledLine(mode: String) throws {
         let view = pane("")
         view.resize(cols: 38, rows: 5)
-        view.feed(text: "\u{1b}#\(mode)https://example.org.test/file")
+        view.render("\u{1b}#\(mode)https://example.org.test/file")
         try #require(view.findNext("example"))
         expectNoLink(view)
 
         let label = pane("")
         label.resize(cols: 38, rows: 5)
-        label.feed(text: "\u{1b}#\(mode)                  \u{1b}]8;;https://example.org\u{7}abc\u{1b}]8;;\u{7}")
+        label.render("\u{1b}#\(mode)                  \u{1b}]8;;https://example.org\u{7}abc\u{1b}]8;;\u{7}")
         select(label, from: 18, to: 21)
         expectNoLink(label)
 
         let fits = pane("")
         fits.resize(cols: 38, rows: 5)
-        fits.feed(text: "\u{1b}#\(mode)https://example.org")
+        fits.render("\u{1b}#\(mode)https://example.org")
         select(fits, from: 8, to: 15)
         #expect(fits.openSelectedLink())
         #expect(fits.requests.map(\.link) == ["https://example.org"])
@@ -114,16 +119,63 @@ struct MacSelectedLinkTests {
         try #require(view.getSelection() == "example")
         expectNoLink(view)
         view.feed(text: "\u{1b}[?2026l")
+        let frozen = view.renderOwner.inspection()
+        try #require(frozen.rowTexts.first?.contains(".test/file") == false)
+        expectNoLink(view)
+        view.frameTick()
+        try #require(view.renderOwner.inspection().rowTexts.first?.contains(".test/file") == true)
         #expect(view.hasSelectedLink)
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
+    }
+
+    @Test(arguments: [false, true])
+    func scaledRowsUseTheRenderedPositionOfEachLinkCell(explicit: Bool) throws {
+        let view = pane("")
+        view.resize(cols: 38, rows: 5)
+        let text = explicit ? "\u{1b}]8;;https://target.example\u{7}example\u{1b}]8;;\u{7}" : "https://example.org"
+        view.render("\u{1b}[8l\u{1b}[2 k\u{1b}#6" + text)
+        try #require(view.findNext("example"))
+        expectNoLink(view)
+    }
+
+    @Test func scrollingMustNotHideAnyPartOfADetectedDestination() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 2)
+        view.render("head\r\nhttps://example.org.test/file")
+        view.scrollTo(row: 0)
+        view.frameTick()
+        view.setSelectionRange(start: Position(col: 8, row: 1), end: Position(col: 15, row: 1))
+        try #require(view.accessibilitySelectedText() == "example")
+        expectNoLink(view)
+        view.scrollTo(row: 1)
+        view.frameTick()
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
+    }
+
+    @Test func scrollingAnExplicitSelectionOffscreenMakesItUnavailable() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 2)
+        view.render("\u{1b}]8;;https://example.org\u{7}link\u{1b}]8;;\u{7}\r\n2\r\n3")
+        view.scrollTo(row: 0)
+        view.frameTick()
+        select(view, from: 0, to: 4)
+        try #require(view.hasSelectedLink)
+        view.scrollTo(row: 1)
+        view.frameTick()
+        try #require(view.getSelection() == "link" && view.accessibilitySelectedText() == nil)
+        expectNoLink(view)
+        view.scrollTo(row: 0)
+        view.frameTick()
+        #expect(view.hasSelectedLink)
     }
 
     @Test(arguments: [true, false])
     func disablingOsc8LeavesTheVisibleImplicitLinkAvailable(disableAfterFeed: Bool) {
         let view = pane("")
         view.enableOsc8Hyperlinks = disableAfterFeed
-        view.feed(text: "\u{1b}]8;;https://target.example\u{7}https://visible.example\u{1b}]8;;\u{7}")
+        view.render("\u{1b}]8;;https://target.example\u{7}https://visible.example\u{1b}]8;;\u{7}")
         view.enableOsc8Hyperlinks = false
         select(view, from: 8, to: 15)
         #expect(view.hasSelectedLink)
@@ -142,11 +194,11 @@ struct MacSelectedLinkTests {
         let view = pane("")
         let width = view.terminalDimensions.cols
         let link = "https://example.org"
-        view.feed(text: String(repeating: " ", count: width - link.count) + link)
-        view.feed(text: String(repeating: "a", count: width) + "/last")
+        view.render(String(repeating: " ", count: width - link.count) + link)
+        view.render(String(repeating: "a", count: width) + "/last")
         select(view, from: width - 3, to: 3, row: 2)
         #expect(view.hasSelectedLink)
-        view.feed(text: "\u{1b}[2;1H\u{1b}[\(width)X")
+        view.render("\u{1b}[2;1H\u{1b}[\(width)X")
         select(view, from: width - 3, to: 3, row: 2)
         expectNoLink(view)
     }
@@ -154,8 +206,9 @@ struct MacSelectedLinkTests {
     private func resizedAlternateScreen(_ text: String, from: Int, to: Int) -> Probe {
         let view = pane("")
         view.resize(cols: from, rows: 5)
-        view.feed(text: "\u{1b}[?1049h" + text)
+        view.render("\u{1b}[?1049h" + text)
         view.resize(cols: to, rows: 5)
+        view.frameTick()
         return view
     }
 
@@ -196,6 +249,7 @@ struct MacSelectedLinkTests {
         try #require(view.requests.map(\.link) == [path])
         view.requests.removeAll()
         view.resize(cols: narrow, rows: 5)
+        view.frameTick()
         view.setSelectionRange(start: start, end: end)
         expectNoLink(view)
     }
@@ -232,7 +286,7 @@ struct MacSelectedLinkTests {
         let width = view.terminalDimensions.cols
         let targets = ["https://example.org/\(path)\u{e9}", "https://example.org/\(path)e\u{301}"]
         let labels = targets.map { "\u{1b}]8;id=x;\($0)\u{7}link\u{1b}]8;;\u{7}" }
-        view.feed(text: String(repeating: " ", count: width - 4) + labels.joined())
+        view.render(String(repeating: " ", count: width - 4) + labels.joined())
         for (row, target) in targets.enumerated() {
             let start = row == 0 ? width - 4 : 0
             view.setSelectionRange(start: Position(col: start, row: row),
@@ -251,7 +305,7 @@ struct MacSelectedLinkTests {
         let width = view.terminalDimensions.cols
         let first = "\u{1b}]8;id=one;https://example.org\u{7}part\u{1b}]8;;\u{7}"
         let next = "\u{1b}]8;id=two;https://example.org\u{7}more\u{1b}]8;;\u{7}"
-        view.feed(text: String(repeating: " ", count: width - 4) + first + next)
+        view.render(String(repeating: " ", count: width - 4) + first + next)
         select(view, from: width - 3, to: 3, row: 1)
         expectNoLink(view)
     }
@@ -286,7 +340,7 @@ struct MacSelectedLinkTests {
     func findOpensAWideLabelAcrossTheRightEdge(_ label: String) throws {
         let view = pane("")
         let width = view.terminalDimensions.cols
-        view.feed(text: String(repeating: " ", count: width - 2)
+        view.render(String(repeating: " ", count: width - 2)
             + "\u{1b}]8;;https://example.org/guide\u{7}\(label)\u{1b}]8;;\u{7}")
         try #require(view.findNext(label))
         #expect(view.getSelection() == label)
@@ -298,7 +352,7 @@ struct MacSelectedLinkTests {
         let view = pane("https://example.org/old")
         select(view, from: 4, to: 12)
         #expect(view.hasSelectedLink)
-        view.feed(text: "\r\u{1b}[2Kplain text")
+        view.render("\r\u{1b}[2Kplain text")
         expectNoLink(view)
     }
 
@@ -310,7 +364,7 @@ struct MacSelectedLinkTests {
         let text = prefix + "界tail"
         let label = explicit ? "\u{1b}]8;;\(target)\u{7}\(text)\u{1b}]8;;\u{7}" : text
         let start = view.terminalDimensions.cols - prefix.count - 1
-        view.feed(text: String(repeating: " ", count: start) + label)
+        view.render(String(repeating: " ", count: start) + label)
         try #require(view.findNext(prefix))
         #expect(view.getSelection() == prefix)
         #expect(view.openSelectedLink())
@@ -326,8 +380,8 @@ struct MacSelectedLinkTests {
         let width = view.terminalDimensions.cols
         let code = "\u{1b}]8;id=guide;https://example.org\u{7}"
         let close = "\u{1b}]8;;\u{7}"
-        view.feed(text: String(repeating: " ", count: width - 3) + code + "ab" + close + " ")
-        view.feed(text: code + "界tail" + close)
+        view.render(String(repeating: " ", count: width - 3) + code + "ab" + close + " ")
+        view.render(code + "界tail" + close)
         select(view, from: width - 3, to: 4, row: 1)
         expectNoLink(view)
     }
@@ -346,7 +400,7 @@ struct MacSelectedLinkTests {
         let link = prefix + "界tail"
         let payload = explicit ? "\u{1b}]8;id=guide;\(link)\u{7}ab界tail\u{1b}]8;;\u{7}" : link
         let start = width - 1 - (explicit ? 2 : prefix.count)
-        view.feed(text: String(repeating: " ", count: start) + payload)
+        view.render(String(repeating: " ", count: start) + payload)
         select(view, from: start, to: 4, row: 1)
         #expect(view.hasSelectedLink)
         #expect(view.openSelectedLink())
@@ -360,7 +414,7 @@ struct MacSelectedLinkTests {
         let width = view.terminalDimensions.cols
         let link = "https://example.org/guide"
         let payload = explicit ? "\u{1b}]8;id=guide;\(link)\u{7}open-guide\u{1b}]8;;\u{7}" : link
-        view.feed(text: String(repeating: " ", count: width - 5) + payload)
+        view.render(String(repeating: " ", count: width - 5) + payload)
         let start = Position(col: width - 3, row: 0)
         let end = Position(col: 0, row: 1)
         for (first, last) in [(start, end), (end, start)] {
@@ -377,7 +431,7 @@ struct MacSelectedLinkTests {
         let view = pane("")
         let link = "https://example.org/"
         let start = view.terminalDimensions.cols - link.count
-        view.feed(text: String(repeating: " ", count: start) + link + "\r\nother")
+        view.render(String(repeating: " ", count: start) + link + "\r\nother")
         select(view, from: start, to: 0, row: 1)
         expectNoLink(view)
     }
@@ -388,7 +442,7 @@ struct MacSelectedLinkTests {
         let width = view.terminalDimensions.cols
         let link = "https://example.org/guide"
         let payload = explicit ? "\u{1b}]8;id=guide;\(link)\u{7}open guide\u{1b}]8;;\u{7}" : link
-        view.feed(text: String(repeating: " ", count: width - 5) + payload)
+        view.render(String(repeating: " ", count: width - 5) + payload)
         select(view, from: width - 3, to: 3, row: 1)
         #expect(view.hasSelectedLink)
         #expect(view.openSelectedLink())
