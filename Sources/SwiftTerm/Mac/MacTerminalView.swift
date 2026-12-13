@@ -3356,15 +3356,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             return
         }
         switch menuItem.tag {
-        case Int(NSFindPanelAction.showFindPanel.rawValue):
-            showFindBar(prefillSelection: true)
+        case Int(NSFindPanelAction.showFindPanel.rawValue), Int(NSFindPanelAction.setFindString.rawValue):
+            showFindBar()
         case Int(NSFindPanelAction.next.rawValue):
             performFind(next: true)
         case Int(NSFindPanelAction.previous.rawValue):
             performFind(next: false)
-        case Int(NSFindPanelAction.setFindString.rawValue):
-            setFindPasteboardFromSelection()
-            showFindBar(prefillSelection: true)
         default:
             break
         }
@@ -3381,11 +3378,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             performFind(next: true)
         case .previousMatch:
             performFind(next: false)
-        case .setSearchString:
-            setFindPasteboardFromSelection()
-            showFindBar(prefillSelection: true)
-        case .showFindInterface:
-            showFindBar(prefillSelection: true)
+        case .setSearchString, .showFindInterface:
+            showFindBar()
         case .hideFindInterface:
             hideFindBar()
         default:
@@ -3495,23 +3489,13 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         scheduleFindCount(after: TerminalView.findCountRefreshInterval)
     }
 
-    private func setFindPasteboardFromSelection() {
-        let selected = withTerminal { _ in
-            selection.getSelectedText()
-        }
-        guard !selected.isEmpty else {
-            return
-        }
-        findPasteboard.clearContents()
-        findPasteboard.setString(selected, forType: .string)
-    }
-
     private func findPasteboardString() -> String? {
         findPasteboard.string(forType: .string)
     }
 
     private func updateFindPasteboard(_ term: String) {
-        guard findPasteboard.string(forType: .string) != term else {
+        // Reopening Find must preserve the spelling of the expression.
+        if let stored = findPasteboardString(), stored.utf8.elementsEqual(term.utf8) {
             return
         }
         findPasteboard.clearContents()
@@ -3608,10 +3592,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         }
     }
 
-    private func showFindBar(prefillSelection: Bool) {
+    private func showFindBar() {
         let bar = ensureFindBar()
         bar.isHidden = false
-        let selectedText = prefillSelection ? withTerminal({ _ in selection.getSelectedText() }) : nil
+        let selectedText = getSelection()
         let initial = (selectedText?.isEmpty == false) ? selectedText : findPasteboardString()
         if let initial {
             bar.searchText = initial

@@ -346,6 +346,56 @@ struct TerminalFindBarTests {
     }
 
     @MainActor
+    @Test func reopeningFindKeepsTheLastRegexSpelling() throws {
+        let bar = FakeFindBar()
+        bar.options = SearchOptions(regex: true)
+        let view = try makeView(with: bar)
+        defer { view.findPasteboard.releaseGlobally() }
+        let composed = "\u{e9}"
+        let decomposed = "e\u{301}"
+        view.feed(text: "\r\n" + composed)
+        try #require(wait { view.visibleRowsText(4..<5) == [composed] })
+
+        bar.type(composed)
+        #expect(view.getSelection() == composed)
+        bar.type(decomposed)
+        try #require(bar.statuses.last == .notFound)
+        try #require(view.getSelection() == nil)
+        let saved = try #require(view.findPasteboard.string(forType: .string))
+        #expect(saved.utf8.elementsEqual(decomposed.utf8))
+        let writes = view.findPasteboard.changeCount
+
+        bar.findBarDelegate?.findBarClose(bar)
+        showFind(view)
+        #expect(bar.searchText.utf8.elementsEqual(decomposed.utf8))
+        #expect(bar.statuses.last == .notFound)
+        #expect(view.findPasteboard.changeCount == writes)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func useSelectionForFindReadsOnlyAnActiveSelection(active: Bool) throws {
+        let bar = FakeFindBar()
+        let view = try makeView(with: bar)
+        defer { view.findPasteboard.releaseGlobally() }
+        bar.type("needle")
+        bar.findBarDelegate?.findBarClose(bar)
+        view.setSelectionRange(start: Position(col: 0, row: 2), end: Position(col: 3, row: 2))
+        try #require(view.getSelection() == "hay")
+        if !active { view.selectNone() }
+        let writes = view.findPasteboard.changeCount
+
+        let item = NSMenuItem()
+        item.tag = NSTextFinder.Action.setSearchString.rawValue
+        view.performTextFinderAction(item)
+        let expected = active ? "hay" : "needle"
+        #expect(view.findPasteboard.string(forType: .string) == expected)
+        #expect(view.findPasteboard.changeCount == writes + (active ? 1 : 0))
+        #expect(bar.searchText == expected)
+        #expect(view.getSelection()?.lowercased() == expected)
+    }
+
+    @MainActor
     @Test func anInvalidPatternIsReportedAsAMessage() throws {
         let bar = FakeFindBar()
         bar.options = SearchOptions(regex: true)
