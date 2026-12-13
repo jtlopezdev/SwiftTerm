@@ -20,10 +20,32 @@ extension LinkLookupTests {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3, scrollback: 0))
         terminal.feed(text: "https://example.org/etc/hosts\r\nnext\r\nlast")
         try #require(terminal.getText(start: Position(col: 0, row: 0), end: Position(col: 10, row: 0)) == "/etc/hosts")
+        let point = Terminal.LinkLookupLocation.screen(Position(col: 1, row: 0))
+        #expect(terminal.link(at: point, mode: .explicitAndImplicit) == nil)
         try #require(destination(in: terminal, column: 1) == nil)
         terminal.feed(text: command)
         try #require(terminal.getText(start: Position(col: 0, row: 1), end: Position(col: 10, row: 1)) == "/etc/hosts")
         #expect(destination(in: terminal, column: 1, row: 1) == nil)
+    }
+
+    @Test(arguments: ["\u{1b}[S", "\u{1b}[T", "\u{1b}[3;11H\n", "\u{1b}[2;11H\u{1b}M",
+                      "\u{1b}[2;11H\u{1b}[L", "\u{1b}[2;11H\u{1b}[M",
+                      "\u{1b}[2;11H\u{1b}[1 @", "\u{1b}[2;11H\u{1b}[1 A"], [17, 19])
+    func scrollingBesideAWrappedPathCannotSplitItsURL(command: String, right: Int) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3))
+        let url = "https://example.org/etc/hosts"
+        terminal.feed(text: url)
+        try #require(destination(in: terminal, column: 1, row: 1) == url)
+        // Only blank columns to the right of /etc/hosts participate in the scroll.
+        terminal.feed(text: "\u{1b}[?69h\u{1b}[11;\(right)s\u{1b}[2;3r" + command)
+        try #require(terminal.getText(start: Position(col: 0, row: 1), end: Position(col: 10, row: 1)) == "/etc/hosts")
+        let path = Terminal.LinkLookupLocation.screen(Position(col: 1, row: 1))
+        let host = Terminal.LinkLookupLocation.screen(Position(col: 8, row: 0))
+        for match in [terminal.link(at: path, mode: .explicitAndImplicit),
+                      terminal.link(at: host, mode: .explicitAndImplicit),
+                      destination(in: terminal, column: 1, row: 1), destination(in: terminal)] {
+            #expect(match == nil || match == url)
+        }
     }
 
     private func destination(in terminal: Terminal, column: Int = 8, row: Int = 0) -> String? {
@@ -40,6 +62,8 @@ extension LinkLookupTests {
         try #require(destination(in: terminal) == url)
         terminal.feed(text: margins + "\u{1b}[2;3r" + command)
         #expect(destination(in: terminal) == nil)
+        let host = Terminal.LinkLookupLocation.screen(Position(col: 8, row: 0))
+        #expect(terminal.link(at: host, mode: .explicitAndImplicit) == nil)
     }
 
     @Test(arguments: ["\u{1b}[S", "\u{1b}[4;1H\n", "\u{1b}[2;1H\u{1b}[M"])
