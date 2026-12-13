@@ -50,6 +50,26 @@ final class LinkLookupTests: TerminalDelegate {
         #expect(terminal.link(at: .screen(Position(col: 4, row: 0)), mode: .explicitOnly) == nil)
     }
 
+    @Test(arguments: [false, true])
+    func aCacheCollisionCannotChangeAnOsc8Destination(reverse: Bool) throws {
+        let terminal = Terminal(delegate: self)
+        // These payloads (including "id=x;") have the same UTF-8 hash slot.
+        // Swift strings compare equal, but a server can distinguish the paths.
+        let base = "https://example.org/2063/"
+        let paths = [base + "\u{e9}", base + "e\u{301}"]
+        let targets = reverse ? Array(paths.reversed()) : paths
+        for target in targets {
+            terminal.feed(text: "\u{1b}]8;id=x;\(target)\u{7}link\u{1b}]8;;\u{7}")
+        }
+        for (index, target) in targets.enumerated() {
+            let col = 4 * index
+            let match = try #require(terminal.linkMatch(at: .screen(Position(col: col, row: 0)),
+                                                        mode: .explicitOnly))
+            #expect(match.range == col..<(col + 4))
+            #expect(match.text.utf8.elementsEqual(target.utf8))
+        }
+    }
+
     @Test func osc8TargetsKeepUTF8ForValidationAndPreview() {
         let terminal = Terminal(delegate: self)
         let target = "https://example.com/日本\u{202E}file"

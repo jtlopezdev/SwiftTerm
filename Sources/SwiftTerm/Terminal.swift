@@ -4013,7 +4013,10 @@ open class Terminal {
         func linkCode(for payload: String, slot: Int) -> UInt16? {
             if linkCodes.isEmpty { return nil }
             let code = linkCodes[slot]
-            return code != 0 && linkPayloads[slot] == payload ? code : nil
+            // Match the bytes used to choose the slot. Equivalent Unicode
+            // spellings can identify different resources.
+            guard code != 0, let cached = linkPayloads[slot] else { return nil }
+            return cached.utf8.elementsEqual(payload.utf8) ? code : nil
         }
 
         func setLinkCode(_ code: UInt16, for payload: String, slot: Int) {
