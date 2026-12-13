@@ -177,6 +177,58 @@ struct TerminalFindBarTests {
     }
 
     @MainActor
+    @Test func theCountFollowsTheActualSelectionWhenItMovesOrClears() throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let options = SearchOptions(regex: true)
+        view.feed(text: "e\u{301}x")
+        try #require(wait { view.visibleRowsText(0..<1) == ["e\u{301}x"] })
+        try #require(view.findNext(".", options: options) && view.findNext(".", options: options))
+        #expect(view.searchMatchSummary(".", options: options).index == 2)
+        view.setSelectionRange(start: Position(col: 1, row: 0), end: Position(col: 2, row: 0))
+        #expect(view.accessibilitySelectedText() == "x")
+        #expect(view.searchMatchSummary(".", options: options).index == 3)
+        view.selectNone()
+        #expect(view.searchMatchSummary(".", options: options).index == 0)
+    }
+
+    @MainActor
+    @Test(arguments: [true, false])
+    func unrelatedOutputPreservesTheExactPositionWithinACell(forward: Bool) throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let options = SearchOptions(regex: true)
+        view.feed(text: "e\u{301}x")
+        try #require(wait { view.visibleRowsText(0..<1) == ["e\u{301}x"] })
+        try #require(view.findNext(".", options: options))
+        if !forward { try #require(view.findNext(".", options: options)) }
+        view.feed(text: "\r\nZ")
+        try #require(wait { view.visibleRowsText(1..<2) == ["Z"] })
+        #expect(view.accessibilitySelectedText() == "e\u{301}")
+        let updated = view.searchMatchSummary(".", options: options)
+        #expect(updated.total == 4 && updated.index == (forward ? 1 : 2))
+        let next = view.find(".", options: options, forward: forward, countLimit: 10, highlights: .findBar)
+        #expect(next.count?.index == (forward ? 2 : 1))
+        #expect(view.accessibilitySelectedText() == "e\u{301}")
+    }
+
+    @MainActor
+    @Test func partialCellMatchesKeepTheWholeCellSelectedAndAdvanceTheCount() throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let cell = "e\u{301}"
+        view.feed(text: cell + "x")
+        try #require(wait { view.visibleRowsText(0..<1) == [cell + "x"] })
+        for (forward, index) in [(true, 1), (true, 2), (true, 3), (false, 2), (false, 1)] {
+            let result = view.find(".", options: SearchOptions(regex: true), forward: forward,
+                                   countLimit: 10, highlights: .findBar)
+            try #require(result.found)
+            #expect(result.count?.total == 3)
+            #expect(result.count?.index == index)
+            let selected = index == 3 ? "x" : cell
+            #expect(view.getSelection() == selected)
+            #expect(view.accessibilitySelectedText() == selected)
+        }
+    }
+
+    @MainActor
     @Test func theProvidedBarIsShownAndDrivesTheSearch() throws {
         let bar = FakeFindBar()
         let view = try makeView(with: bar)

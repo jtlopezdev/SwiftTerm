@@ -328,13 +328,13 @@ final class SearchTests {
         terminal.feed(text: "Hello World Hello")
 
         #expect(engine.findNextWithSelection(term: "", cachedSearchTerm: nil, previousSelection: nil) == nil)
-        #expect(engine.findNextWithSelection(term: "Hello", cachedSearchTerm: nil, previousSelection: nil) == SearchResult(term: "Hello", col: 0, row: 0, size: 5))
+        #expect(engine.findNextWithSelection(term: "Hello", cachedSearchTerm: nil, previousSelection: nil)?.result == SearchResult(term: "Hello", col: 0, row: 0, size: 5))
 
         let selection = SearchSelection(start: Position(col: 0, row: 0), end: Position(col: 5, row: 0))
-        #expect(engine.findNextWithSelection(term: "Hello", cachedSearchTerm: "Hello", previousSelection: selection) == SearchResult(term: "Hello", col: 12, row: 0, size: 5))
+        #expect(engine.findNextWithSelection(term: "Hello", cachedSearchTerm: "Hello", previousSelection: selection)?.result == SearchResult(term: "Hello", col: 12, row: 0, size: 5))
 
         let selectionAtEnd = SearchSelection(start: Position(col: 12, row: 0), end: Position(col: 17, row: 0))
-        #expect(engine.findNextWithSelection(term: "Hello", cachedSearchTerm: "Hello", previousSelection: selectionAtEnd) == SearchResult(term: "Hello", col: 0, row: 0, size: 5))
+        #expect(engine.findNextWithSelection(term: "Hello", cachedSearchTerm: "Hello", previousSelection: selectionAtEnd)?.result == SearchResult(term: "Hello", col: 0, row: 0, size: 5))
     }
 
     @Test func testSearchEngineFindPreviousWithSelection() {
@@ -345,12 +345,12 @@ final class SearchTests {
         terminal.feed(text: "Hello World Hello")
 
         #expect(engine.findPreviousWithSelection(term: "", cachedSearchTerm: nil, previousSelection: nil) == nil)
-        #expect(engine.findPreviousWithSelection(term: "Hello", cachedSearchTerm: nil, previousSelection: nil) == SearchResult(term: "Hello", col: 12, row: 0, size: 5))
+        #expect(engine.findPreviousWithSelection(term: "Hello", cachedSearchTerm: nil, previousSelection: nil)?.result == SearchResult(term: "Hello", col: 12, row: 0, size: 5))
 
         let selectionAtEnd = SearchSelection(start: Position(col: 12, row: 0), end: Position(col: 17, row: 0))
         let previous = engine.findPreviousWithSelection(term: "Hello", cachedSearchTerm: "Hello", previousSelection: selectionAtEnd)
         #expect(previous != nil)
-        #expect(previous?.row == 0)
+        #expect(previous?.result.row == 0)
     }
 
     /// A whole-word search passes over a match inside a longer word to the
@@ -364,7 +364,7 @@ final class SearchTests {
 
         let wholeWord = SearchOptions(wholeWord: true)
         #expect(engine.find(term: "ab", startRow: 0, startCol: 0, searchOptions: wholeWord) == SearchResult(term: "ab", col: 4, row: 0, size: 2))
-        #expect(engine.findPreviousWithSelection(term: "ab", searchOptions: wholeWord, cachedSearchTerm: nil, previousSelection: nil) == SearchResult(term: "ab", col: 4, row: 0, size: 2))
+        #expect(engine.findPreviousWithSelection(term: "ab", searchOptions: wholeWord, cachedSearchTerm: nil, previousSelection: nil)?.result == SearchResult(term: "ab", col: 4, row: 0, size: 2))
     }
 
     // MARK: - SearchService

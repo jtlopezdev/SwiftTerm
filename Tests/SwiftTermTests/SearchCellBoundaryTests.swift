@@ -1,0 +1,85 @@
+import Testing
+
+@testable import SwiftTerm
+
+struct SearchCellBoundaryTests {
+    @Test func anUnlimitedCountIncludesTheCurrentMatch() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        terminal.feed(text: "xx")
+        terminal.terminalLock.withLock {
+            let summary = service.matchSummary(term: "x", options: .init(), limit: .max,
+                                               current: Position(col: 1, row: 0))
+            #expect(summary.index == 2 && summary.total == 2 && !summary.capped)
+        }
+    }
+
+    @Test func aChangedCellDoesNotReuseItsOldTextOffset() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        let options = SearchOptions(regex: true)
+        terminal.feed(text: "e\u{301}x")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: ".", options: options)?.term == "e")
+            #expect(service.findNext(term: ".", options: options)?.term == "\u{301}")
+            service.invalidate()
+        }
+        terminal.feed(text: "\rAB")
+        terminal.terminalLock.withLock {
+            let start = Position(col: 0, row: 0)
+            service.updateLastSelection(SearchSelection(start: start, end: Position(col: 1, row: 0)))
+            #expect(service.matchSummary(term: ".", options: options, limit: 10, current: start).index == 1)
+            #expect(service.findNext(term: ".", options: options)?.term == "B")
+        }
+    }
+
+    @Test func evenIdenticalMatchesWithinOneCellCanBeCountedAndRevisited() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        let options = SearchOptions(regex: true)
+        let term = #"\p{M}"#
+        terminal.feed(text: "e\u{301}\u{301}")
+        terminal.terminalLock.withLock {
+            let accent = SearchResult(term: "\u{301}", col: 0, row: 0, size: 1)
+            #expect(service.findAll(term: term, options: options) == [accent, accent])
+            for (forward, index) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+                let selected = forward ? service.findNext(term: term, options: options)
+                    : service.findPrevious(term: term, options: options)
+                #expect(selected == accent)
+                let current = Position(col: 0, row: 0)
+                #expect(service.matchSummary(term: term, options: options, limit: 10, current: current).index == index)
+            }
+        }
+    }
+
+    @Test(arguments: [
+        (".", ["e", "\u{301}", "x"]),
+        (#"e|\p{M}x|x"#, ["e", "\u{301}x"]),
+        (#"\p{M}|x"#, ["\u{301}", "x"]),
+    ])
+    func consecutiveRegexMatchesInOneCellKeepTheirOwnIndexes(pattern: String, expected: [String]) throws {
+        let (terminal, _) = TerminalTestHarness.makeTerminal(cols: 16, rows: 2)
+        let service = SearchService(terminal: terminal)
+        let options = SearchOptions(regex: true)
+        terminal.feed(text: "e\u{301}x")
+        try terminal.terminalLock.withLock {
+            let matches = service.findAll(term: pattern, options: options)
+            try #require(matches.map(\.term) == expected)
+            for forward in [true, false] {
+                service.reset()
+                let order = forward ? Array(matches.indices) : Array(matches.indices.reversed())
+                for index in order + order {
+                    let selected = forward ? service.findNext(term: pattern, options: options)
+                        : service.findPrevious(term: pattern, options: options)
+                    #expect(selected == matches[index])
+                    let current = selected.map { Position(col: $0.col, row: $0.row) }
+                    let summary = service.matchSummary(term: pattern, options: options, limit: 10, current: current)
+                    #expect(summary.index == index + 1)
+                    #expect(summary.total == expected.count)
+                    let capped = service.matchSummary(term: pattern, options: options, limit: 1, current: current)
+                    #expect(capped.capped && capped.index == (index == 0 ? 1 : 0))
+                }
+            }
+        }
+    }
+}

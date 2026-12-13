@@ -101,12 +101,9 @@ extension TerminalView {
         guard let search else {
             return SearchMatchCount(index: 0, total: 0, capped: false, generation: 0)
         }
-        // Output invalidates the last result but leaves the match selected.
-        var current = search.lastResult.map { Position(col: $0.col, row: $0.row) }
-        if current == nil, let selection {
-            current = currentSearchSelection(selection)?.start
-        }
-        let summary = search.matchSummary(term: term, options: options, limit: limit, current: current)
+        let current = selection.flatMap { currentSearchSelection($0) }
+        search.updateLastSelection(current)
+        let summary = search.matchSummary(term: term, options: options, limit: limit, current: current?.start)
         return SearchMatchCount(index: summary.index, total: summary.total, capped: summary.capped,
                                 generation: search.generation)
     }
