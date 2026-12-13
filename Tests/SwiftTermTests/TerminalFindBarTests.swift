@@ -213,6 +213,20 @@ struct TerminalFindBarTests {
     }
 
     @MainActor
+    @Test func aNewSelectionAtTheSameColumnDoesNotInheritAnAccentMatch() throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let options = SearchOptions(regex: true)
+        let cell = "e\u{301}"
+        view.feed(text: cell + "\r\n" + cell)
+        try #require(wait { view.visibleRowsText(0..<2) == [cell, cell] })
+        for _ in 0..<2 { try #require(view.findNext(".", options: options)) }
+        #expect(view.searchMatchSummary(".", options: options).index == 2)
+        view.setSelectionRange(start: Position(col: 0, row: 1), end: Position(col: 1, row: 1))
+        #expect(view.accessibilitySelectedText() == cell)
+        #expect(view.searchMatchSummary(".", options: options).index == 3)
+    }
+
+    @MainActor
     @Test func theCountFollowsTheActualSelectionWhenItMovesOrClears() throws {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
         let options = SearchOptions(regex: true)
@@ -241,6 +255,8 @@ struct TerminalFindBarTests {
         #expect(view.accessibilitySelectedText() == "e\u{301}")
         let updated = view.searchMatchSummary(".", options: options)
         #expect(updated.total == 4 && updated.index == (forward ? 1 : 2))
+        let capped = view.searchMatchSummary(".", options: options, limit: 1)
+        #expect(capped.index == (forward ? 1 : 0))
         let next = view.find(".", options: options, forward: forward, countLimit: 10, highlights: .findBar)
         #expect(next.count?.index == (forward ? 2 : 1))
         #expect(view.accessibilitySelectedText() == "e\u{301}")

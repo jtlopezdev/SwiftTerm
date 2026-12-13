@@ -3,6 +3,26 @@ import Testing
 @testable import SwiftTerm
 
 struct SearchCellBoundaryTests {
+    @Test func aChangedLookbehindRecountsTheSameCellAtAnyLimit() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        let options = SearchOptions(regex: true)
+        let term = #"(?<=A)e|e\p{M}|z"#
+        terminal.feed(text: "Ae\u{301}z")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: term, options: options)?.term == "e")
+            service.invalidate()
+        }
+        terminal.feed(text: "\rB")
+        terminal.terminalLock.withLock {
+            let start = Position(col: 1, row: 0)
+            service.updateLastSelection(SearchSelection(start: start, end: Position(col: 2, row: 0)))
+            for limit in 1...2 {
+                #expect(service.matchSummary(term: term, options: options, limit: limit, current: start).index == 1)
+            }
+        }
+    }
+
     @Test func aCappedCountSurvivesCombiningTextBeforeTheSelection() {
         let (terminal, _) = TerminalTestHarness.makeTerminal()
         let service = SearchService(terminal: terminal)
