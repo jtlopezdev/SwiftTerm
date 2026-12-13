@@ -84,6 +84,7 @@ extension TerminalView {
 
     private func selectedLink() -> (link: String, params: [String: String], isExplicit: Bool)? {
         // Never enter the render owner from inside the terminal lock.
+        guard !terminal.terminalLock.isLockedByCurrentThread else { return nil }
         let area = CGRect(x: bounds.minX, y: bounds.minY,
                           width: getEffectiveWidth(size: bounds.size), height: bounds.height)
         let visible = visibleRect.intersection(area)
@@ -130,14 +131,21 @@ extension TerminalView {
         terminal.terminalLock.preconditionLocked()
         return rows.allSatisfy { row in
             let line = terminal.displayBuffer.lines[row]
-            guard let columns = linkColumnsLocked(row: row),
-                  frame.contains(columns, row: row, in: terminal.displayBuffer) else { return false }
-            let hit = Position(col: columns.lowerBound, row: row)
+            guard let selection = linkColumnsLocked(row: row), !selection.isEmpty else { return false }
+            // Either endpoint can bisect a wide glyph. Both cells must be
+            // visible and belong to the same OSC 8 label.
+            var start = selection.lowerBound
+            var end = selection.upperBound
+            if start > 0 && line.packedWidth(at: start - 1) == 2 { start -= 1 }
+            if line.packedWidth(at: end - 1) == 2 { end += 1 }
+            let columns = start..<end
+            guard frame.contains(columns, row: row, in: terminal.displayBuffer) else { return false }
+            let hit = Position(col: start, row: row)
             // Canonically equivalent Unicode paths can address different resources.
             guard let label = payloadStringLocked(at: hit), label.utf8.elementsEqual(payload.utf8),
                   let match = terminal.linkMatch(at: .buffer(hit), mode: .explicitOnly),
                   columns.clamped(to: match.range) == columns else { return false }
-            return columns.allSatisfy { !line.packedAttribute(at: $0).style.contains(.invisible) }
+            return columns.allSatisfy { isVisibleLinkCell(in: line, column: $0) }
         }
     }
 
@@ -164,7 +172,14 @@ extension TerminalView {
 
     private func isPlainLinkCell(in line: BufferLine, column: Int) -> Bool {
         !(terminal.enableOsc8Hyperlinks && line.packedCell(at: column).hasPayload)
-            && !line.packedAttribute(at: column).style.contains(.invisible)
+            && isVisibleLinkCell(in: line, column: column)
+    }
+
+    // A blinking suffix can disappear between selection and activation.
+    // Require stable visibility throughout the destination.
+    private func isVisibleLinkCell(in line: BufferLine, column: Int) -> Bool {
+        let style = line.packedAttribute(at: column).style
+        return !style.contains(.invisible) && !style.contains(.blink)
     }
 
     // A wide glyph can leave a spacer before a wrap. Widening without

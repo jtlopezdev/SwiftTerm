@@ -180,6 +180,13 @@ struct MacSelectedLinkTests {
         expectNoLink(view)
     }
 
+    @Test func aLockedCallbackCannotReenterTheRenderOwner() {
+        let view = pane("https://example.org")
+        select(view, from: 8, to: 15)
+        view.withTerminal { _ in expectNoLink(view) }
+        #expect(view.hasSelectedLink)
+    }
+
     @Test func aPendingRedrawCannotReplaceTheVisibleDestination() throws {
         let view = pane("https://example.org")
         select(view, from: 8, to: 15)
