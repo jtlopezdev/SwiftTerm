@@ -4651,7 +4651,11 @@ open class Terminal {
         buffer.pendingWrap = false
         buffer.resetScreenEdgeWrapAfterCursorRow()
         
-        buffer.lines[buffer.y + buffer.yBase].insertPackedCells(
+        let row = buffer.y + buffer.yBase
+        // At the start of history an evicted prefix still has its wrap.
+        // Mark it before ICH moves its first cell past inserted blanks.
+        if row == 0 && buffer.x == 0 { buffer.separateRows(before: row) }
+        buffer.lines[row].insertPackedCells(
             pos: buffer.x, n: pars.count > 0 ? max(pars[0], 1) : 1,
             rightMargin: marginMode ? buffer.marginRight : cols - 1,
             fill: currentEraseBlankCell)

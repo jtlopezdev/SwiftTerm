@@ -38,6 +38,14 @@ extension LinkLookupTests {
         #expect(terminal.link(at: .screen(Position(col: 1, row: 0)), mode: .explicitAndImplicit) == "/var/fresh")
     }
 
+    @Test func insertingABlankBeforeAnEvictedPathDoesNotStartANewLink() throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3, scrollback: 0))
+        terminal.feed(text: "https://example.org/etc/hosts\r\nnext\r\nlast\u{1b}[1;1H\u{1b}[@")
+        try #require(terminal.getText(start: Position(col: 1, row: 0), end: Position(col: 11, row: 0)) == "/etc/hosts")
+        #expect(destination(in: terminal, column: 2) == nil)
+        #expect(terminal.link(at: .screen(Position(col: 2, row: 0)), mode: .explicitAndImplicit) == nil)
+    }
+
     @Test(arguments: [1, 3])
     func aRecycledRowOrInsertedPaddingCannotStartAFileLink(rows: Int) throws {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: rows, scrollback: 0))
