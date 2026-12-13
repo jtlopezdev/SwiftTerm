@@ -316,6 +316,28 @@ struct MacSelectedLinkTests {
         }
     }
 
+    @Test(arguments: ["\u{1b}[2;1H", "\u{1b}[4G"])
+    func movingTheCursorAloneCannotShortenARetainedLink(move: String) throws {
+        let view = pane("")
+        let url = "https://example.org.test/file"
+        view.resize(cols: 40, rows: 5)
+        view.render(url + "\u{1b}[1;3H")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        expectNoLink(view)
+        view.render(move)
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+        view.render("\u{1b}[1;3H")
+        expectNoLink(view)
+        view.withTerminal { $0.resize(cols: 40, rows: 5) }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [url])
+    }
+
     @Test func narrowingACursorParagraphCannotTurnOneUrlIntoTwoNewDestinations() throws {
         let view = pane("")
         view.resize(cols: 24, rows: 5)

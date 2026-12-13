@@ -1336,16 +1336,19 @@ public final class Buffer {
         let savedColumns: Int?
         var savedXAfterCut = -1
         var savedPendingWrapAfterCut = false
+
+        func matches(_ candidate: BufferLine) -> Bool {
+            candidate === line && line.recycleGeneration == recycled && line.generation == generation
+        }
     }
     private var cutCursorLine: CutCursorLine? = nil
 
-    /// While narrowing is reversible, a visible prefix can be only part
-    /// of a destination. Read the same cells a widening would restore.
+    /// A cursor move can temporarily prevent restoration without changing
+    /// the destination. As long as the cells match, include the hidden tail.
     func retainedLine(at row: Int) -> BufferLine {
-        if row == yBase + y, let cut = cutCursorLine, isUntouched(cut) {
-            return cut.full
-        }
-        return lines[row]
+        let line = lines[row]
+        guard let cut = cutCursorLine, cut.matches(line) else { return line }
+        return cut.full
     }
 
     /// Nothing wrote to the cut line since (its counter, recorded after the
@@ -1355,8 +1358,7 @@ public final class Buffer {
     private func isUntouched (_ cut: CutCursorLine) -> Bool
     {
         let index = yBase + y
-        guard index >= 0, index < lines.count, lines [index] === cut.line,
-              cut.line.recycleGeneration == cut.recycled, cut.line.generation == cut.generation,
+        guard index >= 0, index < lines.count, cut.matches(lines[index]),
               columnsBeforeCursor == min (cut.cursorColumns, cut.width) else {
             return false
         }
