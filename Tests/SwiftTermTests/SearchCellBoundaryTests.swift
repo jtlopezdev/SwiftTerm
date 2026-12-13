@@ -3,6 +3,29 @@ import Testing
 @testable import SwiftTerm
 
 struct SearchCellBoundaryTests {
+    @Test func appendingAMarkPreservesTheSelectedOccurrenceAndUpdatesItsEnd() {
+        let (terminal, _) = TerminalTestHarness.makeTerminal()
+        let service = SearchService(terminal: terminal)
+        let options = SearchOptions(regex: true)
+        terminal.feed(text: "e\u{301}")
+        terminal.terminalLock.withLock {
+            #expect(service.findNext(term: ".", options: options)?.term == "e")
+            #expect(service.findNext(term: ".", options: options)?.term == "\u{301}")
+            service.invalidate()
+        }
+        terminal.feed(text: "\u{302}x")
+        terminal.terminalLock.withLock {
+            let start = Position(col: 0, row: 0)
+            service.updateLastSelection(SearchSelection(start: start, end: Position(col: 1, row: 0)))
+            for limit in 1...4 {
+                let index = service.matchSummary(term: ".", options: options, limit: limit, current: start).index
+                #expect(index == (limit == 1 ? 0 : 2))
+            }
+            #expect(service.findNext(term: ".", options: options)?.term == "\u{302}")
+            #expect(service.findPrevious(term: ".", options: options)?.term == "\u{301}")
+        }
+    }
+
     @Test func aChangedLookbehindSplitsOneMatchIntoTwoInsideTheSelection() {
         let (terminal, _) = TerminalTestHarness.makeTerminal()
         let service = SearchService(terminal: terminal)

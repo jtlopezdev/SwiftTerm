@@ -214,8 +214,9 @@ final class SearchService {
         guard let current else { return (0, total, capped) }
         let counted = results.prefix(total)
         if current == lastSelection?.start, let selected = selectedAnchor(term: term, options: options) {
-            if let index = counted.firstIndex(of: selected.hit) { return (index + 1, total, capped) }
-            if !selected.needsValidation || results.dropFirst(total).contains(selected.hit) {
+            let matches = selected.hit.isSameOccurrence(as:)
+            if let index = counted.firstIndex(where: matches) { return (index + 1, total, capped) }
+            if !selected.needsValidation || results.dropFirst(total).contains(where: matches) {
                 return (0, total, capped)
             }
         }

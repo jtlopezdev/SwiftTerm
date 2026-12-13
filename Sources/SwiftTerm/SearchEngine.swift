@@ -26,6 +26,12 @@ struct SearchHit: Equatable {
     let startInset: Int
     let endInset: Int
 
+    /// Appending a combining mark changes the distance to the end of
+    /// the cell without moving or replacing the selected occurrence.
+    func isSameOccurrence (as other: SearchHit) -> Bool {
+        result == other.result && startInset == other.startInset
+    }
+
     func moved(to row: Int) -> SearchHit {
         let moved = SearchResult(term: result.term, col: result.col, row: row, size: result.size)
         return SearchHit(result: moved, startInset: startInset, endInset: endInset)
@@ -479,7 +485,7 @@ final class SearchEngine {
                               mode: .atSelection, adjustment: inset)
         }
         let current = candidate(at: hit.startInset)
-        if current == hit { return hit }
+        if let current, current.isSameOccurrence(as: hit) { return current }
         // If output replaced the old occurrence, the counter falls back
         // to the first match starting here. Resume inside these cells only
         // if that replacement covers the same selection.
