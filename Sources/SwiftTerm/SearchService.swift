@@ -102,7 +102,7 @@ final class SearchService {
         lineCache.invalidate()
         generation &+= 1
         countedMatches = nil
-        anchor = anchor.map { SearchAnchor(hit: $0.hit, needsValidation: true) }
+        anchor = anchor.map { SearchAnchor(hit: $0.hit, needsValidation: true, revision: $0.revision) }
         lastSelection = nil
     }
 
@@ -118,11 +118,21 @@ final class SearchService {
         lastSelection = nil
     }
 
-    func updateLastSelection (_ selection: SearchSelection?) {
-        if let anchor, self.selection(for: anchor.hit.result) != selection {
-            self.anchor = nil
-        }
+    func updateLastSelection (_ selection: SearchSelection?, revision: UInt64? = nil) {
         lastSelection = selection
+        guard let previous = anchor, let selection,
+              previous.revision == nil || previous.revision == revision else {
+            anchor = nil
+            return
+        }
+        // In-place scrolling translates the selected rows without changing
+        // the selection revision. A new user selection has a new revision.
+        let hit = previous.revision == nil ? previous.hit : previous.hit.moved(to: selection.start.row)
+        guard self.selection(for: hit.result) == selection else {
+            anchor = nil
+            return
+        }
+        anchor = SearchAnchor(hit: hit, needsValidation: previous.needsValidation, revision: revision)
     }
 
     /// - Parameter highlights: the owner whose highlight pattern becomes
@@ -165,7 +175,7 @@ final class SearchService {
         state.lastSearchOptions = options
         state.cachedSearchTerm = term
 
-        anchor = hit.map { SearchAnchor(hit: $0, needsValidation: false) }
+        anchor = hit.map { SearchAnchor(hit: $0, needsValidation: false, revision: nil) }
         lastSelection = lastResult.map { selection(for: $0) }
         return lastResult
     }

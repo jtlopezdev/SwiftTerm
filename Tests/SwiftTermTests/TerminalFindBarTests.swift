@@ -177,6 +177,42 @@ struct TerminalFindBarTests {
     }
 
     @MainActor
+    @Test func aLongerPrefixDoesNotMoveTheMatchWithinASelectedCell() throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let options = SearchOptions(regex: true)
+        let cell = "e\u{301}"
+        view.feed(text: "A" + cell + "x")
+        try #require(wait { view.visibleRowsText(0..<1) == ["A" + cell + "x"] })
+        for _ in 0..<3 { try #require(view.findNext(".", options: options)) }
+        #expect(view.searchMatchSummary(".", options: options).index == 3)
+        view.feed(text: "\rA\u{301}")
+        try #require(wait { view.visibleRowsText(0..<1) == ["A\u{301}" + cell + "x"] })
+        #expect(view.accessibilitySelectedText() == cell)
+        #expect(view.searchMatchSummary(".", options: options).index == 4)
+        try #require(view.findPrevious(".", options: options))
+        #expect(view.searchMatchSummary(".", options: options).index == 3)
+        #expect(view.accessibilitySelectedText() == cell)
+    }
+
+    @MainActor
+    @Test func theSelectedMatchFollowsAnInPlaceScroll() throws {
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
+        let options = SearchOptions(regex: true)
+        let cell = "e\u{301}"
+        view.feed(text: "\u{1b}[?1049h\u{1b}[3;1H" + cell + "x")
+        try #require(wait { view.visibleRowsText(2..<3) == [cell + "x"] })
+        for _ in 0..<2 { try #require(view.findNext(".", options: options)) }
+        #expect(view.searchMatchSummary(".", options: options).index == 2)
+        view.feed(text: "\u{1b}[2;5r\u{1b}[5;1H\r\n\u{1b}[1;5r")
+        try #require(wait { view.visibleRowsText(1..<2) == [cell + "x"] })
+        #expect(view.accessibilitySelectedText() == cell)
+        #expect(view.searchMatchSummary(".", options: options).index == 2)
+        try #require(view.findPrevious(".", options: options))
+        #expect(view.searchMatchSummary(".", options: options).index == 1)
+        #expect(view.accessibilitySelectedText() == cell)
+    }
+
+    @MainActor
     @Test func theCountFollowsTheActualSelectionWhenItMovesOrClears() throws {
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 360, height: 240))
         let options = SearchOptions(regex: true)
