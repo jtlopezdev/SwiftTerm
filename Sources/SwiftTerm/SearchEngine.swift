@@ -127,7 +127,7 @@ final class SearchEngine {
         let buffer = terminal.displayBuffer
         let options = searchOptions ?? SearchOptions()
         var results: [SearchResult] = []
-        for row in 0..<buffer.lines.count where !buffer.lines[row].isWrapped {
+        for row in 0..<buffer.lines.count where row == 0 || !buffer.lines[row].isWrapped {
             let entry = logicalLine(at: row)
             let line = entry.lineAsString
             let finished = forEachMatch(of: term, in: line, options: options, deadline: findDeadline) { found, range in
@@ -320,7 +320,7 @@ final class SearchEngine {
             }
             return !late
         }
-        while let found = match(of: term, in: line, from: lower, options: options, isReverseSearch: false) {
+        while let found = nextMatch(of: term, in: line, from: lower, options: options) {
             if isLate() {
                 return false
             }
@@ -416,7 +416,7 @@ final class SearchEngine {
         }
 
         if result == nil && startRow != 0 {
-            for y in 0..<startRow where !buffer.lines[y].isWrapped {
+            for y in 0..<startRow where y == 0 || !buffer.lines[y].isWrapped {
                 searchPosition.startRow = y
                 searchPosition.startCol = 0
                 result = findInLine(term: term, searchPosition: &searchPosition, searchOptions: searchOptions, isReverseSearch: false)
@@ -444,58 +444,42 @@ final class SearchEngine {
 
         lineCache.initLinesCache()
 
-        let maxRow = terminal.displayBuffer.lines.count - 1
-        var startRow = maxRow
-        var startCol = terminal.cols
-        let isReverseSearch = true
+        let rows = terminal.displayBuffer.lines.count
+        guard let selection = previousSelection else {
+            return lastMatch(of: term, in: 0..<rows, options: searchOptions)
+        }
 
-        var searchPosition = SearchPosition(startCol: startCol, startRow: startRow)
-        var result: SearchResult?
-
-        if let previousSelection {
-            startRow = previousSelection.start.row
-            startCol = previousSelection.start.col
-            searchPosition.startRow = startRow
-            searchPosition.startCol = startCol
-            if cachedSearchTerm != term {
-                result = findInLine(term: term, searchPosition: &searchPosition, searchOptions: searchOptions, isReverseSearch: false)
-                if result == nil {
-                    startRow = previousSelection.end.row
-                    startCol = previousSelection.end.col
-                    searchPosition.startRow = startRow
-                    searchPosition.startCol = startCol
-                }
+        var position = SearchPosition(startCol: selection.start.col, startRow: selection.start.row)
+        if cachedSearchTerm != term {
+            if let match = findInLine(term: term, searchPosition: &position, searchOptions: searchOptions) {
+                return match
             }
+            position = SearchPosition(startCol: selection.end.col, startRow: selection.end.row)
         }
 
-        if result == nil {
-            result = findInLine(term: term, searchPosition: &searchPosition, searchOptions: searchOptions, isReverseSearch: isReverseSearch)
+        if let match = findInLine(term: term, searchPosition: &position, searchOptions: searchOptions,
+                                  isReverseSearch: true) {
+            return match
         }
+        // Search earlier lines first, then wrap back through the entire
+        // starting line, even if the selection began on its last row.
+        let origin = min(max(0, position.startRow), rows)
+        return lastMatch(of: term, in: 0..<origin, options: searchOptions)
+            ?? lastMatch(of: term, in: origin..<rows, options: searchOptions)
+    }
 
-        if result == nil {
-            searchPosition.startCol = max(searchPosition.startCol, terminal.cols)
-            if startRow - 1 >= 0 {
-                for y in stride(from: startRow - 1, through: 0, by: -1) {
-                    searchPosition.startRow = y
-                    result = findInLine(term: term, searchPosition: &searchPosition, searchOptions: searchOptions, isReverseSearch: isReverseSearch)
-                    if result != nil {
-                        break
-                    }
-                }
+    private func lastMatch(of term: String, in rows: Range<Int>, options: SearchOptions?) -> SearchResult? {
+        var end = rows.upperBound
+        while end > rows.lowerBound && !findIsLate() {
+            var position = SearchPosition(startCol: terminal.cols, startRow: end - 1)
+            if let match = findInLine(term: term, searchPosition: &position,
+                                      searchOptions: options, isReverseSearch: true) {
+                return match
             }
+            // findInLine moves the position to the first row of that logical line.
+            end = position.startRow
         }
-
-        if result == nil && startRow != maxRow {
-            for y in stride(from: maxRow, through: startRow, by: -1) {
-                searchPosition.startRow = y
-                result = findInLine(term: term, searchPosition: &searchPosition, searchOptions: searchOptions, isReverseSearch: isReverseSearch)
-                if result != nil {
-                    break
-                }
-            }
-        }
-
-        return result
+        return nil
     }
 
     /// Whether the match at `range` stands alone: the scalars beside it,
@@ -534,23 +518,13 @@ final class SearchEngine {
             return nil
         }
 
-        if buffer.lines[searchPosition.startRow].isWrapped {
-            if isReverseSearch {
-                searchPosition.startCol += terminal.cols
-                return nil
-            }
-            // Search the logical line from this row's place in it. A loop,
-            // so a line wrapped over thousands of rows can't overflow the stack.
-            repeat {
+        // Row zero may be a continuation whose previous row left scrollback.
+        while searchPosition.startRow > 0 && buffer.lines[searchPosition.startRow].isWrapped {
 #if DEBUG
-                testingRowVisits &+= 1
+            testingRowVisits &+= 1
 #endif
-                searchPosition.startRow -= 1
-                searchPosition.startCol += terminal.cols
-            } while searchPosition.startRow >= 0 && buffer.lines[searchPosition.startRow].isWrapped
-            guard searchPosition.startRow >= 0 else {
-                return nil
-            }
+            searchPosition.startRow -= 1
+            searchPosition.startCol += terminal.cols
         }
         let row = searchPosition.startRow
         let col = searchPosition.startCol
@@ -563,10 +537,10 @@ final class SearchEngine {
         // A cell boundary can be inside a Character when the terminal moved
         // the cursor between two scalars. Rounding would skip the next cell.
         let offsetIndex = String.Index(utf16Offset: min(offset, stringLine.utf16.count), in: stringLine)
-        guard let found = match(of: term, in: stringLine, from: offsetIndex, options: options,
-                                isReverseSearch: isReverseSearch) else {
-            return nil
-        }
+        let match = isReverseSearch
+            ? previousMatch(of: term, in: stringLine, before: offsetIndex, options: options)
+            : nextMatch(of: term, in: stringLine, from: offsetIndex, options: options)
+        guard let found = match else { return nil }
         let start = stringLine.textInputUTF16Offset(of: found.lowerBound)
         let end = stringLine.textInputUTF16Offset(of: found.upperBound)
         return result(term: options.regex ? String(stringLine[found]) : term, at: start..<end, row: row, offsets: offsets)
@@ -582,16 +556,27 @@ final class SearchEngine {
         return translated
     }
 
-    /// The nearest match the options accept in `line`, from `index` in the
-    /// search's direction. A rejected match doesn't end the search, so one
-    /// search of a logical line finds what its later rows would.
-    private func match (of term: String, in line: String, from index: String.Index, options: SearchOptions,
-                        isReverseSearch: Bool) -> Range<String.Index>? {
+    /// Use the same nonoverlapping matches as the count and highlights.
+    /// Reading "aa" backwards in "aaaaa" would select columns 3 and 1
+    /// instead of the counted matches at 2 and 0.
+    private func previousMatch (of term: String, in line: String, before index: String.Index,
+                                options: SearchOptions) -> Range<String.Index>? {
+        var previous: Range<String.Index>?
+        let finished = forEachMatch(of: term, in: line, options: options, deadline: findDeadline) { found, _ in
+            guard found.upperBound <= index else { return false }
+            previous = found
+            return true
+        }
+        return finished ? previous : nil
+    }
+
+    private func nextMatch (of term: String, in line: String, from index: String.Index,
+                            options: SearchOptions) -> Range<String.Index>? {
         if options.regex {
             guard let regex = regex(for: term, caseSensitive: options.caseSensitive) else {
                 return nil
             }
-            let range = isReverseSearch ? line.startIndex..<index : index..<line.endIndex
+            let range = index..<line.endIndex
             // The search starts in the middle of the line. These options
             // let `^`, `$`, `\b` and lookarounds see the text outside the
             // range, so the start position is not taken as a line start.
@@ -617,26 +602,13 @@ final class SearchEngine {
                     return
                 }
                 if let range = accepted(match) {
-                    // The first match forward, the last match in reverse.
                     found = range
-                    if !isReverseSearch {
-                        stop.pointee = true
-                    }
+                    stop.pointee = true
                 }
             }
             return found
         }
         let compareOptions: String.CompareOptions = options.caseSensitive ? [] : [.caseInsensitive]
-        if isReverseSearch {
-            var upper = index
-            while let match = line.range(of: term, options: compareOptions.union(.backwards), range: line.startIndex..<upper) {
-                if !options.wholeWord || isWholeWord(match, in: line) {
-                    return match
-                }
-                upper = line.index(before: match.upperBound)
-            }
-            return nil
-        }
         var lower = index
         while lower < line.endIndex, let match = line.range(of: term, options: compareOptions, range: lower..<line.endIndex) {
             if !options.wholeWord || isWholeWord(match, in: line) {
