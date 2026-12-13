@@ -16,7 +16,7 @@ struct MacSelectedLinkTests {
             paint()
         }
 
-        func paint() {
+        func paint(clip: CGRect? = nil) {
             frameTick()
             guard let image = bitmapImageRepForCachingDisplay(in: bounds),
                   let context = NSGraphicsContext(bitmapImageRep: image) else {
@@ -26,6 +26,7 @@ struct MacSelectedLinkTests {
             NSGraphicsContext.saveGraphicsState()
             defer { NSGraphicsContext.restoreGraphicsState() }
             NSGraphicsContext.current = context
+            if let clip { context.cgContext.clip(to: clip) }
             draw(bounds)
         }
 
@@ -122,6 +123,61 @@ struct MacSelectedLinkTests {
         select(fits, from: 8, to: 15)
         #expect(fits.openSelectedLink())
         #expect(fits.requests.map(\.link) == ["https://example.org"])
+    }
+
+    @Test func aWideLabelMustFitEvenWhenOnlyItsFirstColumnIsSelected() {
+        let view = pane("")
+        view.resize(cols: 38, rows: 5)
+        view.render("\u{1b}#6" + String(repeating: " ", count: 18)
+                    + "\u{1b}]8;;https://example.org\u{7}界\u{1b}]8;;\u{7}")
+        select(view, from: 18, to: 19)
+        expectNoLink(view)
+    }
+
+    @Test func aClippedDrawCannotConfirmAnUnpaintedDestination() throws {
+        let view = pane("https://example.org")
+        select(view, from: 8, to: 15)
+        try #require(view.hasSelectedLink)
+        view.feed(text: ".test/file")
+        view.paint(clip: CGRect(x: 0, y: 0, width: 1, height: 1))
+        expectNoLink(view)
+        view.paint()
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
+    }
+
+    @Test func aScrollCannotChangeTheSelectedHost() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 3)
+        view.render("https://example.org.test/file")
+        select(view, from: 8, to: 15)
+        try #require(view.hasSelectedLink)
+        view.render("\u{1b}[2;3r\u{1b}[S")
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
+    @Test func scrollingBesideALinkCannotTurnItsPathIntoAFile() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 3)
+        view.render("https://example.org/etc/hosts")
+        try #require(view.findNext("etc"))
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == ["https://example.org/etc/hosts"])
+        view.requests.removeAll()
+        view.render("\u{1b}[?69h\u{1b}[11;17s\u{1b}[2;3r\u{1b}[S")
+        view.setSelectionRange(start: Position(col: 1, row: 1), end: Position(col: 4, row: 1))
+        try #require(view.getSelection() == "etc")
+        _ = view.openSelectedLink()
+        #expect(view.requests.isEmpty || view.requests.map(\.link) == ["https://example.org/etc/hosts"])
+    }
+
+    @Test func aBlinkingSuffixCannotChangeTheVisibleHost() {
+        let view = pane("https://example.org\u{1b}[5m.test/file\u{1b}[0m")
+        view.setTextBlinkVisibleForTesting(false)
+        view.paint()
+        select(view, from: 8, to: 15)
+        expectNoLink(view)
     }
 
     @Test func aPendingRedrawCannotReplaceTheVisibleDestination() throws {
