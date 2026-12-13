@@ -83,6 +83,55 @@ struct MacSelectedLinkTests {
         expectNoLink(view)
     }
 
+    @Test(arguments: ["3", "4", "6"])
+    func aLinkMustFitTheRenderedColumnsOfAScaledLine(mode: String) throws {
+        let view = pane("")
+        view.resize(cols: 38, rows: 5)
+        view.feed(text: "\u{1b}#\(mode)https://example.org.test/file")
+        try #require(view.findNext("example"))
+        expectNoLink(view)
+
+        let label = pane("")
+        label.resize(cols: 38, rows: 5)
+        label.feed(text: "\u{1b}#\(mode)                  \u{1b}]8;;https://example.org\u{7}abc\u{1b}]8;;\u{7}")
+        select(label, from: 18, to: 21)
+        expectNoLink(label)
+
+        let fits = pane("")
+        fits.resize(cols: 38, rows: 5)
+        fits.feed(text: "\u{1b}#\(mode)https://example.org")
+        select(fits, from: 8, to: 15)
+        #expect(fits.openSelectedLink())
+        #expect(fits.requests.map(\.link) == ["https://example.org"])
+    }
+
+    @Test func aPendingRedrawCannotReplaceTheVisibleDestination() throws {
+        let view = pane("https://example.org")
+        select(view, from: 8, to: 15)
+        try #require(view.hasSelectedLink)
+        view.feed(text: "\u{1b}[?2026h.test/file")
+        try #require(view.withTerminal { $0.synchronizedOutputActive })
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+        view.feed(text: "\u{1b}[?2026l")
+        #expect(view.hasSelectedLink)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
+    }
+
+    @Test(arguments: [true, false])
+    func disablingOsc8LeavesTheVisibleImplicitLinkAvailable(disableAfterFeed: Bool) {
+        let view = pane("")
+        view.enableOsc8Hyperlinks = disableAfterFeed
+        view.feed(text: "\u{1b}]8;;https://target.example\u{7}https://visible.example\u{1b}]8;;\u{7}")
+        view.enableOsc8Hyperlinks = false
+        select(view, from: 8, to: 15)
+        #expect(view.hasSelectedLink)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://visible.example"])
+        #expect(view.requests.first?.isExplicit == false)
+    }
+
     @Test func aDetectedDestinationCannotIncludeAnUnselectedExplicitSuffix() {
         let view = pane("https://example.org\u{1b}]8;;https://two.org\u{7}/other\u{1b}]8;;\u{7}")
         select(view, from: 3, to: 9)

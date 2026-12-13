@@ -18,13 +18,15 @@ extension TerminalView {
 
     private func selectedLink() -> (link: String, params: [String: String], isExplicit: Bool)? {
         withTerminal { terminal in
-            guard let selection, selection.active, !selection.isBlock else { return nil }
+            // While a frame is frozen the buffer can already contain a different destination.
+            guard !terminal.synchronizedOutputActive,
+                  let selection, selection.active, !selection.isBlock else { return nil }
             let first = min(selection.start.row, selection.end.row)
             let last = max(selection.start.row, selection.end.row)
             let lines = terminal.displayBuffer.lines
             guard first >= 0, last < lines.count,
                   (first..<last).allSatisfy({ row in
-                      lines[row + 1].isScreenEdgeWrapped && !lines[row].hasTextBeyond(terminal.cols)
+                      lines[row + 1].isScreenEdgeWrapped && !lines[row].hasTextBeyond(linkWidth(of: lines[row]))
                   }),
                   let columns = selection.selectedColumnsRange(row: first, cols: terminal.cols)
             else { return nil }
@@ -73,17 +75,24 @@ extension TerminalView {
               start <= rows.lowerBound, end >= rows.upperBound else { return false }
         return match.rowRanges.allSatisfy { part in
             let line = terminal.displayBuffer.lines[part.row]
-            guard part.range.upperBound <= min(line.count, terminal.cols) else { return false }
+            guard part.range.upperBound <= linkWidth(of: line) else { return false }
             if rows.contains(part.row) {
                 guard let columns = linkColumnsLocked(row: part.row),
                       columns.clamped(to: part.range) == columns else { return false }
             }
-            return part.range.allSatisfy {
-                !line.packedCell(at: $0).hasPayload && !line.packedAttribute(at: $0).style.contains(.invisible)
-            }
+            return part.range.allSatisfy { isPlainLinkCell(in: line, column: $0) }
         }
     }
 
+    // DEC double-width and both halves of double-height rows use two cell widths.
+    private func linkWidth(of line: BufferLine) -> Int {
+        min(line.count, line.renderMode == .single ? terminal.cols : terminal.cols / 2)
+    }
+
+    private func isPlainLinkCell(in line: BufferLine, column: Int) -> Bool {
+        !(terminal.enableOsc8Hyperlinks && line.packedCell(at: column).hasPayload)
+            && !line.packedAttribute(at: column).style.contains(.invisible)
+    }
 
     // A wide glyph can leave a spacer before a wrap. Widening without
     // reflow adds more padding. Typed spaces and wide tails are text.
@@ -91,12 +100,12 @@ extension TerminalView {
         terminal.terminalLock.preconditionLocked()
         let line = terminal.displayBuffer.lines[row]
         guard let columns = selectedColumnsRange(row: row, cols: terminal.cols),
-              columns.upperBound <= line.count else { return nil }
+              columns.upperBound <= linkWidth(of: line) else { return nil }
         guard row + 1 < terminal.displayBuffer.lines.count, columns.upperBound == terminal.cols,
               terminal.displayBuffer.lines[row + 1].isScreenEdgeWrapped else { return columns }
         let end = min(columns.upperBound, line.getTrimmedLength())
         guard end > columns.lowerBound, (end..<columns.upperBound).allSatisfy({
-            !line.packedCell(at: $0).hasPayload && !line.packedAttribute(at: $0).style.contains(.invisible)
+            isPlainLinkCell(in: line, column: $0)
         }) else { return nil }
         return columns.lowerBound..<end
     }
