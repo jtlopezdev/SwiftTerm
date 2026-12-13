@@ -36,7 +36,7 @@ extension TerminalView {
                 return nil
             }
 
-            search.updateLastSelection(currentSearchSelection(selection))
+            search.updateLastSelection(currentSearchSelection(selection), revision: selection.revision)
             let result = next
                 ? search.findNext(term: term, options: options, highlights: highlights)
                 : search.findPrevious(term: term, options: options, highlights: highlights)
@@ -101,12 +101,9 @@ extension TerminalView {
         guard let search else {
             return SearchMatchCount(index: 0, total: 0, capped: false, generation: 0)
         }
-        // Output invalidates the last result but leaves the match selected.
-        var current = search.lastResult.map { Position(col: $0.col, row: $0.row) }
-        if current == nil, let selection {
-            current = currentSearchSelection(selection)?.start
-        }
-        let summary = search.matchSummary(term: term, options: options, limit: limit, current: current)
+        let current = selection.flatMap { currentSearchSelection($0) }
+        search.updateLastSelection(current, revision: selection?.revision)
+        let summary = search.matchSummary(term: term, options: options, limit: limit, current: current?.start)
         return SearchMatchCount(index: summary.index, total: summary.total, capped: summary.capped,
                                 generation: search.generation)
     }
@@ -122,7 +119,7 @@ extension TerminalView {
             guard let search = search, let selection = selection else {
                 return (nil, nil)
             }
-            search.updateLastSelection(currentSearchSelection(selection))
+            search.updateLastSelection(currentSearchSelection(selection), revision: selection.revision)
             let result = forward ? search.findNext(term: term, options: options, highlights: highlights)
                 : search.findPrevious(term: term, options: options, highlights: highlights)
             guard let result else {
@@ -183,6 +180,7 @@ extension TerminalView {
         let range = search?.selectionRange(for: result) ?? (start: Position(col: result.col, row: result.row),
                                                            end: Position(col: result.col, row: result.row))
         selection.setSelection(start: range.start, end: range.end, exactEnd: true)
+        search?.updateLastSelection(currentSearchSelection(selection), revision: selection.revision)
         return result.row
     }
 

@@ -13,6 +13,37 @@ struct SearchResult: Equatable {
     let col: Int
     let row: Int
     let size: Int
+
+    var start: Position { Position(col: col, row: row) }
+}
+
+/// The selection covers complete terminal cells. The search can match
+/// more than once within one cell, so navigation and counts also need
+/// the UTF-16 units between the match and each edge of the selection.
+/// These distances survive changes to the text before the selected cells.
+struct SearchHit: Equatable {
+    let result: SearchResult
+    let startInset: Int
+    let endInset: Int
+
+    /// Appending a combining mark changes the distance to the end of
+    /// the cell without moving or replacing the selected occurrence.
+    func isSameOccurrence (as other: SearchHit) -> Bool {
+        result == other.result && startInset == other.startInset
+    }
+
+    func moved(to row: Int) -> SearchHit {
+        let moved = SearchResult(term: result.term, col: result.col, row: row, size: result.size)
+        return SearchHit(result: moved, startInset: startInset, endInset: endInset)
+    }
+}
+
+/// Output can change a logical line without moving the selected cells.
+/// An old range is only a candidate until a search confirms it again.
+struct SearchAnchor {
+    let hit: SearchHit
+    let needsValidation: Bool
+    let revision: UInt64?
 }
 
 struct SearchSelection: Equatable {
@@ -93,14 +124,18 @@ final class SearchEngine {
         let rows = terminal.displayBuffer.lines.count
         guard (0..<rows).contains(startRow) else { return nil }
         var position = SearchPosition(startCol: startCol, startRow: startRow)
-        return findInLine(term: term, searchPosition: &position, searchOptions: searchOptions)
+        let hit = findInLine(term: term, searchPosition: &position, searchOptions: searchOptions)
             ?? firstMatch(of: term, in: (startRow + 1)..<rows, options: searchOptions)
+        return hit?.result
     }
 
     /// The first `limit` matches, top to bottom, each starting past the end
     /// of the one before. One pass over each logical line: searching again
     /// from each match's end walked the line from its start every time.
-    func findAll (term: String, searchOptions: SearchOptions? = nil, limit: Int) -> [SearchResult] {
+    /// To detect overflow, include one more match and finish the final
+    /// counted cell. A selected occurrence beyond the cap may be in it.
+    func findAll (term: String, searchOptions: SearchOptions? = nil, limit: Int,
+                  probingForMore: Bool = false) -> [SearchHit] {
         guard !term.isEmpty, limit > 0 else {
             return []
         }
@@ -111,16 +146,18 @@ final class SearchEngine {
 
         let buffer = terminal.displayBuffer
         let options = searchOptions ?? SearchOptions()
-        var results: [SearchResult] = []
+        var results: [SearchHit] = []
         for row in 0..<buffer.lines.count where row == 0 || !buffer.lines[row].isWrapped {
             let entry = logicalLine(at: row)
             let line = entry.lineAsString
             let finished = forEachMatch(of: term, in: line, options: options, deadline: findDeadline) { found, range in
-                results.append(result(term: options.regex ? String(line[found]) : term, at: range, row: row,
-                                      offsets: entry.lineOffsets))
-                return results.count < limit
+                let match = hit(term: options.regex ? String(line[found]) : term, at: range, row: row,
+                                offsets: entry.lineOffsets)
+                results.append(match)
+                return results.count < limit ||
+                    (probingForMore && match.result.start == results[limit - 1].result.start)
             }
-            if results.count == limit || !finished {
+            if !finished || (probingForMore ? results.count > limit : results.count == limit) {
                 break
             }
         }
@@ -317,7 +354,7 @@ final class SearchEngine {
     }
 
     /// For one buffer row, the column of each UTF-16 offset in its text.
-    /// This holds the results of `stringLengthToBufferSize` for all offsets.
+    /// This holds the results of `cellBoundary` for all offsets.
     private struct ColumnTable {
         var start: [Int] = [0]
         var end: [Int] = [0]
@@ -362,7 +399,7 @@ final class SearchEngine {
     }
 
     func findNextWithSelection (term: String, searchOptions: SearchOptions? = nil, cachedSearchTerm: String?,
-                                previousSelection: SearchSelection?, selectionIsMatch: Bool = false) -> SearchResult? {
+                                previousSelection: SearchSelection?, anchor: SearchAnchor? = nil) -> SearchHit? {
         if term.isEmpty {
             return nil
         }
@@ -378,8 +415,9 @@ final class SearchEngine {
             return firstMatch(of: term, in: 0..<rows, options: searchOptions)
         }
         var position = SearchPosition(startCol: start.col, startRow: start.row)
+        let resume = validatedHit(anchor, term: term, options: searchOptions)
         if let match = findInLine(term: term, searchPosition: &position, searchOptions: searchOptions,
-                                  mode: continuing && selectionIsMatch ? .next : .atSelection) {
+                                  mode: resume == nil ? .atSelection : .next, adjustment: -(resume?.endInset ?? 0)) {
             return match
         }
         // The rest of the logical line was searched above. Include its
@@ -389,7 +427,7 @@ final class SearchEngine {
             ?? firstMatch(of: term, in: 0..<next, options: searchOptions)
     }
 
-    private func firstMatch (of term: String, in rows: Range<Int>, options: SearchOptions?) -> SearchResult? {
+    private func firstMatch (of term: String, in rows: Range<Int>, options: SearchOptions?) -> SearchHit? {
         let buffer = terminal.displayBuffer
         for row in rows where row == 0 || !buffer.lines[row].isWrapped {
             if findIsLate() { return nil }
@@ -401,7 +439,8 @@ final class SearchEngine {
         return nil
     }
 
-    func findPreviousWithSelection (term: String, searchOptions: SearchOptions? = nil, cachedSearchTerm: String?, previousSelection: SearchSelection?) -> SearchResult? {
+    func findPreviousWithSelection (term: String, searchOptions: SearchOptions? = nil, cachedSearchTerm: String?,
+                                    previousSelection: SearchSelection?, anchor: SearchAnchor? = nil) -> SearchHit? {
         if term.isEmpty {
             return nil
         }
@@ -424,8 +463,9 @@ final class SearchEngine {
             position = SearchPosition(startCol: selection.end.col, startRow: selection.end.row)
         }
 
+        let resume = validatedHit(anchor, term: term, options: searchOptions)
         if let match = findInLine(term: term, searchPosition: &position, searchOptions: searchOptions,
-                                  mode: .previous) {
+                                  mode: .previous, adjustment: resume?.startInset ?? 0) {
             return match
         }
         // Search earlier lines first, then wrap back through the entire
@@ -435,7 +475,26 @@ final class SearchEngine {
             ?? lastMatch(of: term, in: origin..<rows, options: searchOptions)
     }
 
-    private func lastMatch (of term: String, in rows: Range<Int>, options: SearchOptions?) -> SearchResult? {
+    private func validatedHit (_ anchor: SearchAnchor?, term: String, options: SearchOptions?) -> SearchHit? {
+        guard let anchor else { return nil }
+        let hit = anchor.hit
+        guard anchor.needsValidation else { return hit }
+        func candidate(at inset: Int) -> SearchHit? {
+            var position = SearchPosition(startCol: hit.result.col, startRow: hit.result.row)
+            return findInLine(term: term, searchPosition: &position, searchOptions: options,
+                              mode: .atSelection, adjustment: inset)
+        }
+        let current = candidate(at: hit.startInset)
+        if let current, current.isSameOccurrence(as: hit) { return current }
+        // If output replaced the old occurrence, the counter falls back
+        // to the first match starting here. Resume inside these cells only
+        // if that replacement covers the same selection.
+        guard let first = hit.startInset == 0 ? current : candidate(at: 0),
+              first.result.start == hit.result.start, first.result.size == hit.result.size else { return nil }
+        return first
+    }
+
+    private func lastMatch (of term: String, in rows: Range<Int>, options: SearchOptions?) -> SearchHit? {
         var end = rows.upperBound
         while end > rows.lowerBound && !findIsLate() {
             var position = SearchPosition(startCol: terminal.cols, startRow: end - 1)
@@ -479,7 +538,7 @@ final class SearchEngine {
     }
 
     private func findInLine (term: String, searchPosition: inout SearchPosition, searchOptions: SearchOptions? = nil,
-                             mode: LineSearch = .next) -> SearchResult? {
+                             mode: LineSearch = .next, adjustment: Int = 0) -> SearchHit? {
 #if DEBUG
         testingRowVisits &+= 1
 #endif
@@ -504,17 +563,17 @@ final class SearchEngine {
         let cacheEntry = logicalLine(at: row)
         let stringLine = cacheEntry.lineAsString
         let offsets = cacheEntry.lineOffsets
-        let offset = bufferColsToStringOffset(startRow: row, cols: col, offsets: offsets)
+        let offset = bufferColsToStringOffset(startRow: row, cols: col, offsets: offsets) + adjustment
         let options = searchOptions ?? SearchOptions()
         // A cell boundary can be inside a Character when the terminal moved
         // the cursor between two scalars. Rounding would skip the next cell.
-        let offsetIndex = String.Index(utf16Offset: min(offset, stringLine.utf16.count), in: stringLine)
+        let offsetIndex = String.Index(utf16Offset: min(max(0, offset), stringLine.utf16.count), in: stringLine)
         guard let found = match(of: term, in: stringLine, at: offsetIndex, options: options, mode: mode) else {
             return nil
         }
         let start = stringLine.textInputUTF16Offset(of: found.lowerBound)
         let end = stringLine.textInputUTF16Offset(of: found.upperBound)
-        return result(term: options.regex ? String(stringLine[found]) : term, at: start..<end, row: row, offsets: offsets)
+        return hit(term: options.regex ? String(stringLine[found]) : term, at: start..<end, row: row, offsets: offsets)
     }
 
     /// The text of the logical line that starts at `row`, from the cache.
@@ -601,7 +660,7 @@ final class SearchEngine {
     }
 
     /// Map a matched UTF-16 range back to the cells of the logical line.
-    private func result (term matchTerm: String, at range: Range<Int>, row: Int, offsets: [Int]) -> SearchResult {
+    private func hit (term matchTerm: String, at range: Range<Int>, row: Int, offsets: [Int]) -> SearchHit {
         var startRowOffset = 0
         while startRowOffset < offsets.count - 1 && range.lowerBound >= offsets[startRowOffset + 1] {
             startRowOffset += 1
@@ -614,24 +673,19 @@ final class SearchEngine {
 
         let startColOffset = range.lowerBound - offsets[startRowOffset]
         let endColOffset = range.upperBound - offsets[endRowOffset]
-        let startColIndex = stringLengthToBufferSize(
+        let start = cellBoundary(
             row: row + startRowOffset, offset: startColOffset, roundUp: false)
-        let endColIndex = stringLengthToBufferSize(
+        let end = cellBoundary(
             row: row + endRowOffset, offset: endColOffset, roundUp: true)
-        let size = endColIndex - startColIndex + terminal.cols * (endRowOffset - startRowOffset)
+        let size = end.column - start.column + terminal.cols * (endRowOffset - startRowOffset)
 
-        return SearchResult(term: matchTerm, col: startColIndex, row: row + startRowOffset, size: size)
+        let result = SearchResult(term: matchTerm, col: start.column, row: row + startRowOffset, size: size)
+        return SearchHit(result: result, startInset: start.inset, endInset: end.inset)
     }
 
-    private func stringLengthToBufferSize(row: Int, offset: Int,
-                                          roundUp: Bool) -> Int {
+    private func cellBoundary (row: Int, offset: Int, roundUp: Bool) -> (column: Int, inset: Int) {
         let buffer = terminal.displayBuffer
-        guard row >= 0 && row < buffer.lines.count else {
-            return 0
-        }
-        if offset == 0 {
-            return 0
-        }
+        guard row >= 0 && row < buffer.lines.count, offset > 0 else { return (0, 0) }
 
         let line = buffer.lines[row]
         var stringOffset = 0
@@ -641,15 +695,15 @@ final class SearchEngine {
             let width = max(1, Int(cell.width))
             let nextStringOffset = stringOffset + cell.getText().utf16.count
             if offset < nextStringOffset {
-                return roundUp ? column + width : column
+                return roundUp ? (column + width, nextStringOffset - offset) : (column, offset - stringOffset)
             }
             if offset == nextStringOffset {
-                return column + width
+                return (column + width, 0)
             }
             stringOffset = nextStringOffset
             column += width
         }
-        return column
+        return (column, 0)
     }
 
     private func bufferColsToStringOffset (startRow: Int, cols: Int, offsets: [Int]) -> Int {
