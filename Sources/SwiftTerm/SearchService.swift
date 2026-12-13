@@ -123,31 +123,17 @@ final class SearchService {
     @discardableResult
     func findNext (term: String, options: SearchOptions = SearchOptions(),
                    highlights: SearchHighlightOwner? = .host) -> SearchResult? {
-        guard state.isValidSearchTerm(term) else {
-            lastResult = nil
-            lastSelection = nil
-            state.reset()
-            if let highlights {
-                highlightPatterns[highlights] = nil
-            }
-            return nil
-        }
-
-        if let highlights {
-            highlightPatterns[highlights] = (term, options)
-        }
-        state.lastSearchOptions = options
-        let result = engine.findNextWithSelection(term: term, searchOptions: options, cachedSearchTerm: state.cachedSearchTerm, previousSelection: lastSelection)
-        state.cachedSearchTerm = term
-
-        lastResult = result
-        lastSelection = result.map { selection(for: $0) }
-        return result
+        find(term: term, options: options, highlights: highlights, forward: true)
     }
 
     @discardableResult
     func findPrevious (term: String, options: SearchOptions = SearchOptions(),
                        highlights: SearchHighlightOwner? = .host) -> SearchResult? {
+        find(term: term, options: options, highlights: highlights, forward: false)
+    }
+
+    private func find (term: String, options: SearchOptions, highlights: SearchHighlightOwner?,
+                       forward: Bool) -> SearchResult? {
         guard state.isValidSearchTerm(term) else {
             lastResult = nil
             lastSelection = nil
@@ -161,8 +147,14 @@ final class SearchService {
         if let highlights {
             highlightPatterns[highlights] = (term, options)
         }
+        let knownMatch = !state.didOptionsChange(options) && lastResult.map { selection(for: $0) } == lastSelection
+        let result = forward
+            ? engine.findNextWithSelection(term: term, searchOptions: options,
+                                           cachedSearchTerm: state.cachedSearchTerm, previousSelection: lastSelection,
+                                           selectionIsMatch: knownMatch)
+            : engine.findPreviousWithSelection(term: term, searchOptions: options,
+                                               cachedSearchTerm: state.cachedSearchTerm, previousSelection: lastSelection)
         state.lastSearchOptions = options
-        let result = engine.findPreviousWithSelection(term: term, searchOptions: options, cachedSearchTerm: state.cachedSearchTerm, previousSelection: lastSelection)
         state.cachedSearchTerm = term
 
         lastResult = result
