@@ -153,6 +153,35 @@ struct FontResizeColumnsTests {
         #expect(scroller?.doubleValue == 1)
     }
 
+    @Test func anInsetTerminalRoutesOverlayHitsInParentCoordinates() throws {
+        let parent = NSView(frame: CGRect(x: 0, y: 0, width: 500, height: 280))
+        let view = TerminalView(frame: CGRect(x: 24, y: 30, width: 400, height: 200))
+        parent.addSubview(view)
+        view.scrollerStyle = .overlay
+        view.applyScrollerState(.init(isEnabled: true, doubleValue: 0.5, knobProportion: 0.2))
+        view.showOverlayScroller()
+        parent.layoutSubtreeIfNeeded()
+        let scroller = try #require(view.subviews.compactMap { $0 as? NSScroller }.first)
+        try #require(!scroller.isHidden && !scroller.frame.isEmpty)
+        let center = NSPoint(x: scroller.frame.midX, y: scroller.frame.midY)
+        let button = NSButton(frame: NSRect(x: center.x - 36, y: center.y - 12, width: 24, height: 24))
+        view.addSubview(button)
+        let adjacent = NSPoint(x: button.frame.midX, y: button.frame.midY)
+        try #require(!button.frame.intersects(scroller.frame))
+        #expect(parent.hitTest(view.convert(adjacent, to: parent)) === button)
+        #expect(parent.hitTest(view.convert(center, to: parent)) === scroller)
+        let top = NSPoint(x: center.x, y: scroller.frame.maxY - 2)
+        #expect(parent.hitTest(view.convert(top, to: parent)) === scroller)
+        // A custom Find provider can place a control above the scrollbar.
+        button.frame.origin.x = view.bounds.maxX - button.frame.width
+        try #require(button.frame.contains(center))
+        #expect(parent.hitTest(view.convert(center, to: parent)) === button)
+        button.removeFromSuperview()
+        #expect(parent.hitTest(view.convert(center, to: parent)) === scroller)
+        view.isHidden = true
+        #expect(parent.hitTest(view.convert(center, to: parent)) !== scroller)
+    }
+
     /// The font-change path (`resetFont`) and the live-resize path
     /// (`processSizeChange`) must agree on the column count for a given frame,
     /// so zooming the font in and back out never drifts the column count.

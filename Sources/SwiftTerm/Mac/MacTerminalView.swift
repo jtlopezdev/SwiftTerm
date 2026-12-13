@@ -1728,12 +1728,6 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         // Scroller position is managed by Auto Layout constraints
     }
 
-    open override func hitTest(_ point: NSPoint) -> NSView? {
-        if scrollerStyle == .overlay, !scroller.isHidden, scroller.frame.contains(point) {
-            return scroller
-        }
-        return super.hitTest(point)
-    }
 
     /// This method sents the `nativeForegroundColor` and `nativeBackgroundColor`
     /// to match macOS default colors for text and its background.
