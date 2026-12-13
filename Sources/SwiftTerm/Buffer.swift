@@ -1418,6 +1418,7 @@ public final class Buffer {
         if cut.fullLength <= newCols {
             cutCursorLine = nil
         } else {
+            cut.line.markTextTruncated()
             cutCursorLine?.width = newCols
             cutCursorLine?.generation = cut.line.generation
         }

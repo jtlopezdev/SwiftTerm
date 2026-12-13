@@ -10528,12 +10528,11 @@ open class Terminal {
         // rows. Such a seam stays wrapped, but is no longer a screen edge.
         var missingPrefix = buffer.lines[startRow].isWrapped &&
             (startRow == 0 || buffer.lines[startRow - 1].getTrimmedLength() > 0)
-        // The final row of a cut paragraph can itself have lost a suffix,
-        // even if no further row follows it.
-        let cutBefore = missingPrefix && !buffer.lines[startRow].isScreenEdgeWrapped
+        // Inspect the row that supplies the text, including a saved tail.
+        // A previous row's cut does not mean the final row also lost text.
         let cutAfter = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
             buffer.lines[endRow + 1].getTrimmedLength() > 0
-        var missingSuffix = cutBefore || cutAfter
+        var missingSuffix = sourceLine(endRow).hasTruncatedText || cutAfter
         if !hasOneRole {
             // Keep only the cells around the target that have its role.
             let role = roles[targetIndex]

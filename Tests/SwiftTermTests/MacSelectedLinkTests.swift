@@ -338,6 +338,85 @@ struct MacSelectedLinkTests {
         #expect(view.requests.map(\.link) == [url])
     }
 
+    @Test(arguments: [true, false])
+    func discardingTheSavedTailDoesNotMakeItsPrefixADestination(clearHistory: Bool) throws {
+        let view = pane("")
+        view.resize(cols: 40, rows: 5)
+        view.render("https://example.org.test/file\u{1b}[1;3H")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        if clearHistory {
+            view.withTerminal { $0.clearScrollback() }
+        } else {
+            view.render("\u{1b}[2;1H")
+            view.withTerminal { $0.resize(cols: 40, rows: 5) }
+        }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+        view.render("\u{1b}[1;1H\u{1b}[2Khttps://example.org")
+        select(view, from: 8, to: 15)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org"])
+    }
+
+    @Test func losingAPartiallyRestoredTailCannotShortenALink() throws {
+        let view = pane("")
+        view.resize(cols: 40, rows: 5)
+        view.render("https://example.org.test/file")
+        view.withTerminal {
+            $0.resize(cols: 16, rows: 5)
+            $0.resize(cols: 19, rows: 5)
+            $0.clearScrollback()
+        }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
+    @Test func aLinkBeforeTheCursorStillOpensAfterReflow() throws {
+        let view = pane("")
+        let url = "https://example.org.test/file"
+        view.resize(cols: 40, rows: 5)
+        view.render(url + "\r\nbelow")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        try #require(view.getSelection() == "example")
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [url])
+    }
+
+    @Test func aWholeUrlAfterACutAndASpaceRemainsUsable() throws {
+        let view = pane("")
+        let url = "https://example.org"
+        view.resize(cols: 24, rows: 5)
+        view.render(String(repeating: "a", count: 24) + " " + url)
+        view.withTerminal { $0.resize(cols: 20, rows: 5) }
+        view.frameTick()
+        view.setSelectionRange(start: Position(col: 9, row: 1), end: Position(col: 16, row: 1))
+        try #require(view.getSelection() == "example")
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [url])
+    }
+
+    @Test func aWideWrapCannotHideTheLossOfTheFinalColumn() throws {
+        let view = pane("")
+        view.resize(cols: 25, rows: 5)
+        let url = "https://example.org/ab"
+        view.render(String(repeating: "x", count: 24) + "界 " + url)
+        view.setSelectionRange(start: Position(col: 11, row: 1), end: Position(col: 18, row: 1))
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == [url])
+        view.requests.removeAll()
+        view.withTerminal { $0.resize(cols: 24, rows: 5) }
+        view.frameTick()
+        view.setSelectionRange(start: Position(col: 11, row: 1), end: Position(col: 18, row: 1))
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
     @Test func narrowingACursorParagraphCannotTurnOneUrlIntoTwoNewDestinations() throws {
         let view = pane("")
         view.resize(cols: 24, rows: 5)

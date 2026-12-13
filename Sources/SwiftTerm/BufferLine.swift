@@ -274,6 +274,16 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// copying their cells.
     var contentGeneration: UInt64 { _generation & (BufferLine.renderOnlyStep - 1) }
 
+    /// The cursor paragraph is cut instead of reflowed. Losing a suffix
+    /// can turn a URL into another URL. Remember the cut through resizes,
+    /// until the program replaces this content or the row is recycled.
+    private var truncatedGeneration: UInt64?
+    var hasTruncatedText: Bool { truncatedGeneration == contentGeneration }
+
+    func markTextTruncated() {
+        truncatedGeneration = contentGeneration
+    }
+
     @inline(__always)
     private func bump() { _generation &+= 1 }
 
@@ -327,6 +337,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         usedLength = other.usedLength
         usedStart = other.usedStart
         tailBlankCell = other.tailBlankCell
+        if other.hasTruncatedText { markTextTruncated() }
     }
 
     /// Returns the number of CharData cells in this row
@@ -944,7 +955,11 @@ public final class BufferLine: CustomDebugStringConvertible {
         let changesContent = cols < len
             ? (cols..<len).contains { storage.rawCell(at: $0) != PackedCell() }
             : fill != PackedCell()
-        defer { changesContent ? bump() : bumpRenderOnly() }
+        let truncated = hasTruncatedText || (changesContent && hasTextBeyond(cols))
+        defer {
+            changesContent ? bump() : bumpRenderOnly()
+            if truncated { markTextTruncated() }
+        }
 
         storage = storage.resized(to: cols, fill: fill)
         if cols < len {
