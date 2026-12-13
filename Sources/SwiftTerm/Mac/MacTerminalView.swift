@@ -365,8 +365,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     private var findCountPending = false
     /// The search generation the find bar's count was taken at.
     private var findCountGeneration: Int?
-    /// Shares the query with other applications. Tests use a private one.
-    var findPasteboard = NSPasteboard(name: .find)
+    /// Shares queries through the system Find pasteboard by default.
+    /// Hosts can assign their own board before showing Find and are
+    /// responsible for releasing any uniquely named board they create.
+    public final var findPasteboard = NSPasteboard(name: .find)
     /// Makes the find bar this view shows; `nil` selects the built-in one.
     ///
     /// The view calls this the first time it needs a find bar and keeps the
