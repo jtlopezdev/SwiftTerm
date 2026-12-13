@@ -132,10 +132,6 @@ extension TerminalView {
               match.rowRanges.count == end - first.row + 1,
               first.row <= rows.lowerBound, end >= rows.upperBound,
               frame.paragraphIsCurrent(at: match.row, in: buffer) else { return false }
-        // A lost URL prefix can turn a retained suffix into a file path.
-        if first.row == 0 && first.range.lowerBound == 0 && buffer.lines[0].isScreenEdgeWrapped {
-            return false
-        }
         return match.rowRanges.allSatisfy { part in
             let line = buffer.lines[part.row]
             guard frame.contains(part.range, row: part.row, in: buffer) else { return false }

@@ -9993,7 +9993,7 @@ open class Terminal {
         case .explicitOnly:
             return nil
         case .explicitAndImplicit:
-            return implicitLinkMatch(at: position, in: buffer, columnLimit: includingClippedText ? .max : cols)
+            return implicitLinkMatch(at: position, in: buffer, includingClippedText: includingClippedText)
         }
     }
 
@@ -10078,12 +10078,13 @@ open class Terminal {
         )
     }
 
-    private func implicitLinkMatch(at position: Position, in buffer: Buffer, columnLimit: Int) -> LinkMatch?
+    private func implicitLinkMatch(at position: Position, in buffer: Buffer, includingClippedText: Bool) -> LinkMatch?
     {
 #if SWIFTTERM_EMBEDDED
         return nil
 #else
-        guard let lineMap = buildGhosttyImplicitLineMap(at: position, in: buffer, columnLimit: columnLimit) else {
+        guard let lineMap = buildGhosttyImplicitLineMap(at: position, in: buffer,
+                                                       includingClippedText: includingClippedText) else {
             return nil
         }
         guard let regex = Self.ghosttyImplicitLinkRegex else {
@@ -10110,6 +10111,14 @@ open class Terminal {
 #if DEBUG
             testingImplicitLinkCandidates &+= 1
 #endif
+            // A discarded URL can leave a path starting after '?' or '#',
+            // even on a later row. A space followed by a fresh scheme or
+            // rooted path separates it from any lost URL or filename.
+            if includingClippedText && lineMap.missingPrefix {
+                guard lineMap.text[..<textRange.lowerBound].unicodeScalars.last == " ",
+                      Self.ghosttyImplicitDirectPrefixRegex?.firstMatch(
+                        in: lineMap.text, options: .anchored, range: match.range) != nil else { return nil }
+            }
             let matchStart = lineMap.text.textInputValidUTF16Offset(match.range.lowerBound, rounding: .backward)
             var offset = 0
             var rowRanges: [LinkMatch.RowRange] = []
@@ -10183,6 +10192,7 @@ open class Terminal {
         let text: String
         let cells: [GhosttyImplicitCellRef]
         let targetIndex: Int
+        let missingPrefix: Bool
     }
 
     private static let ghosttyImplicitURLSchemes = #"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:"#
@@ -10409,12 +10419,16 @@ open class Terminal {
     /// head, with or without a background color), or cells that a resize
     /// without reflow added.
     private func buildGhosttyImplicitLineMap(at position: Position, in buffer: Buffer,
-                                              columnLimit: Int) -> GhosttyImplicitLineMap?
+                                              includingClippedText: Bool) -> GhosttyImplicitLineMap?
     {
         guard position.row >= 0 && position.row < buffer.lines.count else {
             return nil
         }
 
+        let columnLimit = includingClippedText ? Int.max : cols
+        func sourceLine(_ row: Int) -> BufferLine {
+            includingClippedText ? buffer.retainedLine(at: row) : buffer.lines[row]
+        }
         let targetRow = position.row
         let targetLine = buffer.lines[targetRow]
         let targetRawLimit = min(cols, targetLine.count)
@@ -10454,7 +10468,7 @@ open class Terminal {
         var hasOneRole = true
 
         for row in startRow...endRow {
-            let line = buffer.lines[row]
+            let line = sourceLine(row)
             let limit = min(columnLimit, line.getTrimmedLength())
             var col = 0
             while col < limit {
@@ -10492,6 +10506,7 @@ open class Terminal {
             return nil
         }
 
+        var missingPrefix = startRow == 0 && buffer.lines[0].isScreenEdgeWrapped
         if !hasOneRole {
             // Keep only the cells around the target that have its role.
             let role = roles[targetIndex]
@@ -10503,6 +10518,7 @@ open class Terminal {
             while end < roles.count && roles[end] == role {
                 end += 1
             }
+            if first > 0 { missingPrefix = false }
             cells = Array(cells[first..<end])
             targetIndex -= first
             // Read the characters again. An offset into `text` is not a
@@ -10510,7 +10526,7 @@ open class Terminal {
             // it.
             text = ""
             for cell in cells {
-                let character = buffer.lines[cell.row].packedView(at: cell.col).getCharacter()
+                let character = sourceLine(cell.row).packedView(at: cell.col).getCharacter()
                 text.append(character == "\u{0}" ? " " : character)
             }
         }
@@ -10518,7 +10534,8 @@ open class Terminal {
         return GhosttyImplicitLineMap(
             text: text,
             cells: cells,
-            targetIndex: targetIndex
+            targetIndex: targetIndex,
+            missingPrefix: missingPrefix
         )
     }
 

@@ -1339,6 +1339,15 @@ public final class Buffer {
     }
     private var cutCursorLine: CutCursorLine? = nil
 
+    /// While narrowing is reversible, a visible prefix can be only part
+    /// of a destination. Read the same cells a widening would restore.
+    func retainedLine(at row: Int) -> BufferLine {
+        if row == yBase + y, let cut = cutCursorLine, isUntouched(cut) {
+            return cut.full
+        }
+        return lines[row]
+    }
+
     /// Nothing wrote to the cut line since (its counter, recorded after the
     /// cut, is the same; the line wasn't recycled for another), the cursor
     /// is still on it where the cut left it (pending wrap included), and

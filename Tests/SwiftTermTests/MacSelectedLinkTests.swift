@@ -147,22 +147,28 @@ struct MacSelectedLinkTests {
         #expect(view.requests.map(\.link) == ["https://example.org"])
     }
 
-    @Test(arguments: ["", " "])
+    @Test(arguments: ["", "?", "#", " ", "?12345678912345678?", "?12345678912345678 "])
     func aDiscardedUrlPrefixDoesNotLeaveALocalFile(separator: String) throws {
         let view = pane("")
-        view.resize(cols: 19, rows: 2)
+        let moreRows = separator.count / 19
+        view.resize(cols: 19, rows: 2 + moreRows)
         view.changeScrollback(1)
         view.render("https://example.org\(separator)/other/file")
-        let first = 1 + separator.count
-        view.setSelectionRange(start: Position(col: first, row: 1), end: Position(col: first + 5, row: 1))
-        try #require(view.hasSelectedLink)
+        let first = 1 + separator.count % 19
+        let row = 1 + moreRows
+        view.setSelectionRange(start: Position(col: first, row: row), end: Position(col: first + 5, row: row))
+        let separate = separator.hasSuffix(" ")
+        let link = separate ? "/other/file" : "https://example.org\(separator)/other/file"
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == [link])
+        view.requests.removeAll()
         view.render("\r\nnext\r\nlast")
         view.scrollTo(row: 0)
         view.frameTick()
         try #require(view.getSelection() == "other")
-        try #require(view.visibleRowsText(0..<1).first?.hasPrefix(separator + "/other/file") == true)
+        try #require(view.visibleRowsText(moreRows..<(moreRows + 1)).first?.contains("/other/file") == true)
         try #require(view.withTerminal { $0.displayBuffer.linesTop == 1 && $0.displayBuffer.lines[0].isScreenEdgeWrapped })
-        if separator.isEmpty {
+        if !separate {
             expectNoLink(view)
         } else {
             #expect(view.openSelectedLink())
@@ -259,6 +265,41 @@ struct MacSelectedLinkTests {
         view.render("\u{1b}[2;1H\u{1b}[\(width)X")
         select(view, from: width - 3, to: 3, row: 2)
         expectNoLink(view)
+    }
+
+    @Test(arguments: ["", "$ \u{1b}]133;B\u{7}"])
+    func aNormalScreenResizeCannotOpenPartOfTheCursorLine(prompt: String) throws {
+        let view = pane("")
+        let url = "https://example.org.test/file"
+        let start = prompt.isEmpty ? 0 : 2
+        view.resize(cols: 40, rows: 5)
+        view.render(prompt + url)
+        for width in [19, 24, 40] {
+            view.withTerminal { $0.resize(cols: width + start, rows: 5) }
+            view.frameTick()
+            select(view, from: start + 8, to: start + 15)
+            try #require(view.getSelection() == "example")
+            if width < url.count {
+                expectNoLink(view)
+            } else {
+                #expect(view.openSelectedLink())
+                #expect(view.requests.map(\.link) == [url])
+            }
+        }
+    }
+
+    @Test func aShortLinkBeforeACutAndAReplacementAfterItRemainUsable() throws {
+        let view = pane("")
+        view.resize(cols: 40, rows: 5)
+        view.render("https://example.org and more text")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.frameTick()
+        select(view, from: 8, to: 15)
+        try #require(view.openSelectedLink())
+        view.render("\r\u{1b}[Khttps://changed.org")
+        select(view, from: 8, to: 15)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org", "https://changed.org"])
     }
 
     private func resizedAlternateScreen(_ text: String, from: Int, to: Int) -> Probe {
