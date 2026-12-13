@@ -303,6 +303,17 @@ public final class Buffer {
         }
     }
 
+    /// A continuation at the start of the ring has lost its previous row.
+    /// Replacing its first cell starts fresh text, just as on a shifted row.
+    @inline(__always)
+    private func prepareForTextWrite(_ line: BufferLine) {
+        // A one-row screen can wrap into a newly recycled blank row.
+        if _x == 0 && _y == 0 && _yBase == 0 && line.isWrapped && line.hasContinuationText {
+            line.isWrapped = false
+        }
+        clearTextOverwrittenImagesFromLine(line)
+    }
+
     /// Removes inline images that normal terminal output replaces.
     /// Kitty placements are stored independently in the terminal core.
     func clearTextOverwrittenImagesFromLine(_ line: BufferLine) {
@@ -616,7 +627,7 @@ public final class Buffer {
         for col in 0..<line.count {
             let cell = line.packedCell(at: col)
             if cell.semanticContentCode >= 1 && cell.semanticContentCode <= 5 {
-                line.setPackedCell(cell.replacingSemanticContentCode(0), at: col)
+                line.setPackedCell(cell.replacingSemanticContentCode(0), at: col, replacesText: false)
             }
         }
     }
@@ -1185,9 +1196,10 @@ public final class Buffer {
                 // calls makeEmpty), making resize O(scrollback capacity). Empty slots
                 // are created on demand at the buffer's current cols, so they never
                 // need resizing here.
-                for i in 0..<lines.count {
-                    lines[i].resize(cols: newCols,
-                                    fill: defaultBlank)
+                // A page without reflow may still hold the wider original
+                // rows. Widening in steps must never cut their text.
+                for i in 0..<lines.count where lines[i].count < newCols {
+                    lines[i].resize(cols: newCols, fill: defaultBlank)
                 }
 
             }
@@ -1218,8 +1230,7 @@ public final class Buffer {
                 for _ in (newRows..<rows).reversed () {
                     if lines.count > newRows + yBase {
                         if lines.count > yBase + self.y + 1 {
-                            // The line is a blank line below the cursor, remove it
-                            lines.pop ()
+                            removeRowBelowCursor()
                         } else {
                             // The line is the cursor, scroll down
                             yBase += 1
@@ -1263,13 +1274,16 @@ public final class Buffer {
         }
         
         if isReflowEnabled {
-            reflow (newCols, newRows)
+            let clipped = reflow (newCols, newRows)
             // The cursor's line isn't reflowed (the program redraws it): if the
             // trim below cuts its end off, the end is kept, to be put back if
             // the terminal widens again before anything writes to that line.
             if cols > newCols {
                 keepCursorLineTail (newCols: newCols, cursorColumns: cursorColumns,
                                     savedColumns: savedOnCursorLine ? savedColumns : nil)
+                // Use the rows that actually skipped reflow. The cursor may
+                // have moved onto an intact reflowed paragraph since then.
+                for line in clipped { line.recordTruncation(at: newCols) }
                 // Trim the end of the line off if cols shrunk
                 // lines.count, not lines.maxLength (see the widen loop above).
                 for i in 0..<lines.count {
@@ -1336,8 +1350,56 @@ public final class Buffer {
         let savedColumns: Int?
         var savedXAfterCut = -1
         var savedPendingWrapAfterCut = false
+
+        func matches(_ candidate: BufferLine) -> Bool {
+            candidate === line && line.recycleGeneration == recycled && line.generation == generation
+        }
     }
     private var cutCursorLine: CutCursorLine? = nil
+
+    /// Separate only the rows whose neighbors will change. Before moving
+    /// anything we can still tell which sides of a wrapped link survive.
+    /// Positive offsets move rows down, negative offsets move them up.
+    func separateRowsForShift(top: Int, bottom: Int, offset: Int) {
+        separateRows(before: top)
+        separateRows(before: bottom + 1)
+        let boundary = offset > 0 ? bottom + 1 - offset : top - offset
+        if boundary > top && boundary <= bottom {
+            separateRows(before: boundary)
+        }
+    }
+
+    func separateRows(before row: Int) {
+        guard row >= 0, row < lines.count else { return }
+        let next = lines[row]
+        guard next.isWrapped else { return }
+        let previous = row > 0 ? lines[row - 1] : nil
+        guard next.couldContinueLink(after: previous, columns: cols) else {
+            next.isWrapped = false
+            return
+        }
+        if let previous { previous.recordTruncation(at: previous.count, cause: .separated) }
+        next.wrapCause = .lostPrefix
+    }
+
+    private func removeRowBelowCursor(retainingColumns width: Int? = nil) {
+        let last = lines.count - 1
+        if last > 0, lines[last].isWrapped, lines[last].hasContinuationText {
+            let previous = lines[last - 1]
+            // Reflow trims to the destination width after copying. A
+            // height change alone keeps even the cells past the viewport.
+            previous.recordTruncation(at: width ?? previous.count)
+        }
+        lines.pop()
+    }
+
+    /// A cursor move can temporarily prevent restoration without changing
+    /// the destination. As long as the cells match, include the hidden tail.
+    func retainedLine(at row: Int) -> BufferLine {
+        let line = lines[row]
+        guard let cut = cutCursorLine, cut.matches(line) else { return line }
+        return cut.full
+    }
 
     /// Nothing wrote to the cut line since (its counter, recorded after the
     /// cut, is the same; the line wasn't recycled for another), the cursor
@@ -1346,8 +1408,7 @@ public final class Buffer {
     private func isUntouched (_ cut: CutCursorLine) -> Bool
     {
         let index = yBase + y
-        guard index >= 0, index < lines.count, lines [index] === cut.line,
-              cut.line.recycleGeneration == cut.recycled, cut.line.generation == cut.generation,
+        guard index >= 0, index < lines.count, cut.matches(lines[index]),
               columnsBeforeCursor == min (cut.cursorColumns, cut.width) else {
             return false
         }
@@ -1402,11 +1463,13 @@ public final class Buffer {
         let end = min (cut.fullLength, newCols)
         if end > cut.width {
             cut.line.copyFrom (cut.full, srcCol: cut.width, dstCol: cut.width, len: end - cut.width)
+            cut.line.truncatedAfter = cut.full.truncatedAfter.filter { $0.key < end }
             cut.line.restoreSemanticMarks (cut.marks, width: newCols)
         }
         if cut.fullLength <= newCols {
             cutCursorLine = nil
         } else {
+            cut.line.recordTruncation(at: newCols)
             cutCursorLine?.width = newCols
             cutCursorLine?.generation = cut.line.generation
         }
@@ -1953,12 +2016,13 @@ public final class Buffer {
         public static func Null () -> InsertionSet { InsertionSet (lines: [], start: 0, isNull: true) }
     }
     
-    func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int)
+    func reflowNarrower (_ oldCols: Int, _ oldRows: Int, _ newCols: Int, _ newRows: Int) -> [BufferLine]
     {
         // Gather all BufferLines that need to be inserted into the Buffer here so that they can be
         // batched up and only committed once
         var toInsert : [InsertionSet] = []
         var countToInsert = 0
+        var clipped = [BufferLine]()
 
         // Go backwards as many lines may be trimmed and this will avoid considering them
         var y = lines.count-1
@@ -1988,9 +2052,9 @@ public final class Buffer {
                 // These rows keep their cells, and the resize then cuts
                 // them. A row that loses text does not continue on the next
                 // row for link lookup.
-                for i in 1..<max (wrappedLines.count, 1)
-                    where wrappedLines [i - 1].getTrimmedLength () > newCols {
-                    wrappedLines [i].clearScreenEdgeWrap ()
+                for (i, line) in wrappedLines.enumerated() where line.hasTextBeyond(newCols) {
+                    clipped.append(line)
+                    if i + 1 < wrappedLines.count { wrappedLines[i + 1].clearScreenEdgeWrap() }
                 }
                 continue
             }
@@ -2085,7 +2149,7 @@ public final class Buffer {
                 if yBase == 0 {
                     if self.y < newRows - 1 {
                         self.y += 1
-                        lines.pop ()
+                        removeRowBelowCursor(retainingColumns: newCols)
                     } else {
                         yBase += 1
                         yDisp += 1
@@ -2106,6 +2170,7 @@ public final class Buffer {
         }
 
         rearrange (toInsert, countToInsert)
+        return clipped
     }
 
     func rearrange (_ toInsert: [InsertionSet], _ countToInsert: Int)
@@ -2137,7 +2202,12 @@ public final class Buffer {
             while i >= 0 {
                 defer { i = i-1 }
                 if !nextToInsert.isNull && nextToInsert.start > originalLineIndex + countInsertedSoFar {
-                        // Insert extra lines here, adjusting i as needed
+                    // A row below the cursor can be popped while its new
+                    // continuations are still waiting in the insertion list.
+                    if nextToInsert.start > originalLineIndex + countInsertedSoFar + 1 {
+                        nextToInsert.lines.first?.wrapCause = .lostPrefix
+                    }
+                    // Insert extra lines here, adjusting i as needed
                     for nexti in (0..<nextToInsert.lines.count).reversed() {
                         if i < 0 {
                             // if we reflow and the content has to be scrolled back past the beginning
@@ -2165,19 +2235,16 @@ public final class Buffer {
         }
     }
     
-    func reflow (_ newCols: Int, _ newRows: Int)
+    /// Returns rows whose text beyond the new width will be discarded.
+    func reflow (_ newCols: Int, _ newRows: Int) -> [BufferLine]
     {
-        if cols == newCols {
-            return
-        }
-        // iterate through rows, ignore the last one as it cannot be wrapped
-
+        guard cols != newCols else { return [] }
+        defer { recalculateLinesWithImagesCount() }
         if newCols > cols {
             reflowWider (cols, rows, newCols, newRows)
-        } else {
-            reflowNarrower (cols, rows, newCols, newRows)
+            return []
         }
-        recalculateLinesWithImagesCount()
+        return reflowNarrower (cols, rows, newCols, newRows)
     }
     
 #if !SWIFTTERM_EMBEDDED
@@ -2244,7 +2311,7 @@ public final class Buffer {
             let available = right - _x + 1
             let runLen = min(available, bytes.endIndex - idx)
             let row = _lines[_y + _yBase]
-            clearTextOverwrittenImagesFromLine(row)
+            prepareForTextWrite(row)
             row.setPackedAsciiRun(bytes, sourceStart: idx, count: runLen, at: _x,
                                   styleID: styleID, payloadCode: payloadCode,
                                   semanticContentCode: semanticCode)
@@ -2295,7 +2362,7 @@ public final class Buffer {
             // and costs a retain and a release for each run.
             let x = _x
             _lines.withLine(_y + _yBase) { row in
-                clearTextOverwrittenImagesFromLine(row)
+                prepareForTextWrite(row)
                 row.setPackedAsciiRun(bytes, sourceStart: consumed, count: runLength,
                                       at: x, styleID: styleID, payloadCode: payloadCode,
                                       semanticContentCode: semanticCode)
@@ -2362,8 +2429,18 @@ public final class Buffer {
     @inline(__always)
     func resetScreenEdgeWrap(after row: Int) {
         let next = row + 1
-        if next < _lines.count {
-            _lines.withLine(next) { $0.clearScreenEdgeWrap() }
+        guard row >= 0, next < _lines.count else { return }
+        let losesContinuation = _lines.withLine(next) { line in
+            let continued = line.isScreenEdgeWrapped && line.getTrimmedLength() > 0
+            line.clearScreenEdgeWrap()
+            return continued
+        }
+        if losesContinuation {
+            // An edit before a URL can leave its entire prefix untouched.
+            // Keep the boundary with its glyph through deletion and resizing.
+            _lines.withLine(row) { line in
+                line.recordTruncation(at: line.count)
+            }
         }
     }
 
@@ -2424,7 +2501,7 @@ public final class Buffer {
             guard end > consumed else { break }
             remainingColumns -= column - _x
             let row = _lines[_y + _yBase]
-            clearTextOverwrittenImagesFromLine(row)
+            prepareForTextWrite(row)
             row.setPackedScalarRun(
                 scalars, widths: widths, sourceStart: consumed, count: end - consumed,
                 columns: column - _x, at: _x, styleID: styleID,
@@ -2497,7 +2574,7 @@ public final class Buffer {
         }
 
         // Write current char to buffer and advance cursor.
-        clearTextOverwrittenImagesFromLine(bufferRow)
+        prepareForTextWrite(bufferRow)
         bufferRow.repairSeamsForWrite(at: _x, width: chWidth)
         bufferRow.setPackedCell(cell, at: _x)
         var last = _x
