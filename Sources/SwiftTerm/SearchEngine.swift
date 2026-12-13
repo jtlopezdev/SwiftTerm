@@ -409,7 +409,8 @@ final class SearchEngine {
         lineCache.initLinesCache()
 
         let rows = terminal.displayBuffer.lines.count
-        let continuing = cachedSearchTerm == term
+        let pattern = SearchPattern(term: term, options: searchOptions ?? SearchOptions())
+        let continuing = pattern.hasSameTerm(as: cachedSearchTerm)
         let start = continuing ? previousSelection?.end : previousSelection?.start
         guard let start, (0..<rows).contains(start.row) else {
             return firstMatch(of: term, in: 0..<rows, options: searchOptions)
@@ -455,7 +456,8 @@ final class SearchEngine {
         }
 
         var position = SearchPosition(startCol: selection.start.col, startRow: selection.start.row)
-        if cachedSearchTerm != term {
+        let pattern = SearchPattern(term: term, options: searchOptions ?? SearchOptions())
+        if !pattern.hasSameTerm(as: cachedSearchTerm) {
             if let match = findInLine(term: term, searchPosition: &position, searchOptions: searchOptions,
                                       mode: .atSelection) {
                 return match
@@ -525,7 +527,8 @@ final class SearchEngine {
 
     /// The compiled pattern, kept for the next row and the next search.
     private func regex (for pattern: String, caseSensitive: Bool) -> NSRegularExpression? {
-        if let compiledRegex, compiledRegex.pattern == pattern, compiledRegex.caseSensitive == caseSensitive {
+        if let compiledRegex, compiledRegex.caseSensitive == caseSensitive,
+           compiledRegex.pattern.utf8.elementsEqual(pattern.utf8) {
             return compiledRegex.regex
         }
         let regex = try? NSRegularExpression(pattern: pattern, options: caseSensitive ? [] : [.caseInsensitive])

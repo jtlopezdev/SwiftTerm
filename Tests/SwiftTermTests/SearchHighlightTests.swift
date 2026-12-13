@@ -94,6 +94,32 @@ struct SearchHighlightTests {
 
     // MARK: - Snapshot
 
+    @Test(arguments: [false, true])
+    func aCanonicallyEquivalentRegexRefreshesHighlights(afterTimeout: Bool) {
+        let view = makeView()
+        view.feed(text: "\u{e9} e\u{301} e\u{301}")
+        let snapshot = TerminalSnapshot()
+        let options = SearchOptions(regex: true)
+        if afterTimeout { view.withTerminal { _ in view.search.visibleMatchTimeLimit = 0 } }
+        #expect(view.findNext("\u{e9}", options: options, scrollToResult: false))
+        refresh(snapshot, from: view)
+        if afterTimeout {
+            #expect(snapshot.searchRetryTime > 0)
+            snapshot.searchRetryTime = .max
+            view.withTerminal { _ in view.search.visibleMatchTimeLimit = 10_000_000_000 }
+        } else {
+            #expect(snapshot.searchMatchRows.first == [0..<1])
+        }
+
+        #expect(view.findNext("e\u{301}", options: options, scrollToResult: false))
+        refresh(snapshot, from: view)
+        #expect(snapshot.searchRetryTime == 0)
+        #expect(snapshot.searchMatchRows.first == [2..<3, 4..<5])
+        #expect(snapshot.searchMatchChangedRows == 0...0)
+        refresh(snapshot, from: view)
+        #expect(snapshot.searchMatchChangedRows == nil)
+    }
+
     @Test func theSnapshotHoldsTheMatchesOfTheVisibleRows() {
         let view = makeView()
         view.feed(text: "foo bar foo\r\nbaz foo")

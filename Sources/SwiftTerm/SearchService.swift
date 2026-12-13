@@ -23,7 +23,7 @@ final class SearchService {
     }
 
     private let terminal: Terminal
-    private let state = SearchState()
+    private var lastPattern: SearchPattern?
     private let lineCache: SearchLineCache
     private let engine: SearchEngine
     private var lastSelection: SearchSelection?
@@ -40,10 +40,10 @@ final class SearchService {
     private(set) var generation = 0
     /// The matches of the last count, kept until the content changes: going
     /// from one match to the next then costs no further pass over the buffer.
-    private var countedMatches: (term: String, options: SearchOptions, limit: Int, results: [SearchHit])?
+    private var countedMatches: (pattern: SearchPattern, limit: Int, results: [SearchHit])?
     /// The highlight pattern of each owner. A find sets only its owner's
     /// pattern, so the find bar does not remove the highlights of the host.
-    private var highlightPatterns: [SearchHighlightOwner: (term: String, options: SearchOptions)] = [:]
+    private var highlightPatterns: [SearchHighlightOwner: SearchPattern] = [:]
 #if DEBUG
     var testingSearchRowVisits: Int { engine.testingRowVisits }
     var testingVisibleRowsTranslated: Int { engine.testingVisibleRowsTranslated }
@@ -52,7 +52,7 @@ final class SearchService {
     /// The pattern that "highlight all matches" paints: the find bar's
     /// pattern while it has one, or else the host's. `invalidate()` keeps
     /// it. `reset()` and `clearHighlightPattern()` remove it.
-    var activePattern: (term: String, options: SearchOptions)? {
+    var activePattern: SearchPattern? {
         highlightPatterns[.findBar] ?? highlightPatterns[.host]
     }
 
@@ -113,7 +113,7 @@ final class SearchService {
         lineCache.invalidate()
         generation &+= 1
         countedMatches = nil
-        state.reset()
+        lastPattern = nil
         anchor = nil
         lastSelection = nil
     }
@@ -151,42 +151,42 @@ final class SearchService {
 
     private func find (term: String, options: SearchOptions, highlights: SearchHighlightOwner?,
                        forward: Bool) -> SearchResult? {
-        guard state.isValidSearchTerm(term) else {
+        guard !term.isEmpty else {
             anchor = nil
             lastSelection = nil
-            state.reset()
+            lastPattern = nil
             if let highlights {
                 highlightPatterns[highlights] = nil
             }
             return nil
         }
 
+        let pattern = SearchPattern(term: term, options: options)
         if let highlights {
-            highlightPatterns[highlights] = (term, options)
+            highlightPatterns[highlights] = pattern
         }
-        let previous = selectedAnchor(term: term, options: options)
+        let previous = selectedAnchor(for: pattern)
         let hit = forward
             ? engine.findNextWithSelection(term: term, searchOptions: options,
-                                           cachedSearchTerm: state.cachedSearchTerm, previousSelection: lastSelection,
+                                           cachedSearchTerm: lastPattern?.term, previousSelection: lastSelection,
                                            anchor: previous)
             : engine.findPreviousWithSelection(term: term, searchOptions: options,
-                                               cachedSearchTerm: state.cachedSearchTerm, previousSelection: lastSelection,
+                                               cachedSearchTerm: lastPattern?.term, previousSelection: lastSelection,
                                                anchor: previous)
-        state.lastSearchOptions = options
-        state.cachedSearchTerm = term
+        lastPattern = pattern
 
         anchor = hit.map { SearchAnchor(hit: $0, needsValidation: false, revision: nil) }
         lastSelection = lastResult.map { selection(for: $0) }
         return lastResult
     }
 
-    private func selectedAnchor (term: String, options: SearchOptions) -> SearchAnchor? {
-        guard lastSelection != nil, state.cachedSearchTerm == term, !state.didOptionsChange(options) else { return nil }
+    private func selectedAnchor (for pattern: SearchPattern) -> SearchAnchor? {
+        guard lastSelection != nil, lastPattern == pattern else { return nil }
         return anchor
     }
 
     func findAll (term: String, options: SearchOptions = SearchOptions(), limit: Int = Constants.defaultHighlightLimit) -> [SearchResult] {
-        guard state.isValidSearchTerm(term) else {
+        guard !term.isEmpty else {
             return []
         }
 
@@ -199,21 +199,22 @@ final class SearchService {
     ///   `current` is nil or is not one of the first `limit` matches.
     ///   `capped` is true when there are more than `limit` matches.
     func matchSummary (term: String, options: SearchOptions, limit: Int, current: Position?) -> (index: Int, total: Int, capped: Bool) {
-        guard state.isValidSearchTerm(term), limit > 0 else {
+        guard !term.isEmpty, limit > 0 else {
             return (0, 0, false)
         }
+        let pattern = SearchPattern(term: term, options: options)
         let results: [SearchHit]
-        if let countedMatches, countedMatches.term == term, countedMatches.options == options, countedMatches.limit == limit {
+        if let countedMatches, countedMatches.pattern == pattern, countedMatches.limit == limit {
             results = countedMatches.results
         } else {
             results = engine.findAll(term: term, searchOptions: options, limit: limit, probingForMore: true)
-            countedMatches = (term, options, limit, results)
+            countedMatches = (pattern, limit, results)
         }
         let total = min(results.count, limit)
         let capped = results.count > limit
         guard let current else { return (0, total, capped) }
         let counted = results.prefix(total)
-        if current == lastSelection?.start, let selected = selectedAnchor(term: term, options: options) {
+        if current == lastSelection?.start, let selected = selectedAnchor(for: pattern) {
             let matches = selected.hit.isSameOccurrence(as:)
             if let index = counted.firstIndex(where: matches) { return (index + 1, total, capped) }
             if !selected.needsValidation || results.dropFirst(total).contains(where: matches) {

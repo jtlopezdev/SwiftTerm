@@ -334,11 +334,11 @@ final class TerminalSnapshot {
             applySearchMatchRows([])
             return
         }
-        if let late = lateSearchPattern, late.term != pattern.term || late.options != pattern.options {
+        if let lateSearchPattern, lateSearchPattern != pattern {
             resetSearchRetry()
         }
         let key = SearchMatchKey(firstRow: firstRow, cols: cols, rowCount: visibleCount,
-                                 term: pattern.term, options: pattern.options,
+                                 pattern: pattern,
                                  hiddenRowsGeneration: lineCrossesEdge ? search.generation : nil)
         guard key != searchMatchKey || contentChanged else { return }
         searchMatchKey = key
@@ -395,8 +395,7 @@ final class TerminalSnapshot {
         let firstRow: Int
         let cols: Int
         let rowCount: Int
-        let term: String
-        let options: SearchOptions
+        let pattern: SearchPattern
         /// `SearchService.generation`, or nil when the matches depend only
         /// on the visible rows.
         let hiddenRowsGeneration: Int?
@@ -413,7 +412,7 @@ final class TerminalSnapshot {
     /// The wait that the next late search gives.
     private var searchRetryWait: UInt64 = TerminalSnapshot.searchRetryInterval
     /// The pattern of the last late search, nil after a search in time.
-    private var lateSearchPattern: (term: String, options: SearchOptions)?
+    private var lateSearchPattern: SearchPattern?
     /// Not nil when a search was too slow: the view must ask for a frame
     /// after this time (nanoseconds). Without that frame, an idle screen
     /// keeps its highlights off. The value stays until a frame takes it,
