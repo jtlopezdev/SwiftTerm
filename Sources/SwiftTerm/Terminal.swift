@@ -618,9 +618,11 @@ open class Terminal {
 
     private func prepareForColumnShift(top: Int, bottom: Int) {
         guard top <= bottom else { return }
+        // Wraps belong to whole rows. Even a scroll between interior
+        // margins breaks those wraps, so record both sides before copying.
+        buffer.separateRows(before: top)
         for row in top...bottom {
-            if buffer.marginLeft == 0 { buffer.separateRows(before: row) }
-            if buffer.marginRight == cols - 1 { buffer.separateRows(before: row + 1) }
+            buffer.separateRows(before: row + 1)
             let line = buffer.lines[row]
             line.repairWideSeam(at: buffer.marginLeft)
             line.repairWideSeam(at: buffer.marginRight + 1)
@@ -5110,7 +5112,7 @@ open class Terminal {
         line.repairWideSeam(at: end)
         line.replacePackedCells(start: start, end: end,
                                 fill: currentEraseBlankCell)
-        if clearWrap {
+        if clearWrap || (start == 0 && end > 0 && buffer.yBase + y == 0) {
             line.isWrapped = false
         }
         // As Ghostty's `cursorResetWrap` for EL: text that ends in erased
@@ -7855,7 +7857,6 @@ open class Terminal {
             }
 
             selectionsInvalidateForColumnRestrictedScroll (top: row, bottom: row + rowCount, left: buffer.marginLeft, right: buffer.marginRight)
-            hardenBidiScrollBoundaries(insertedAtTop: true, count: p)
         } else {
             let top = buffer.yBase + buffer.scrollTop
             let bottom = buffer.yBase + buffer.scrollBottom
@@ -7926,7 +7927,6 @@ open class Terminal {
             }
 
             selectionsInvalidateForColumnRestrictedScroll (top: row, bottom: row + rowCount, left: buffer.marginLeft, right: buffer.marginRight)
-            hardenBidiScrollBoundaries(insertedAtTop: false, count: p)
         } else {
             let top = buffer.yBase + buffer.scrollTop
             let bottom = buffer.yBase + buffer.scrollBottom
@@ -7951,25 +7951,6 @@ open class Terminal {
         }
         // this.maxRange();
         refreshScrolledRegion(top: buffer.scrollTop, bottom: buffer.scrollBottom, canBlit: false)
-    }
-
-    private func hardenBidiScrollBoundaries(insertedAtTop: Bool, count: Int) {
-        let top = buffer.yBase + buffer.scrollTop
-        let bottom = buffer.yBase + buffer.scrollBottom
-        guard top >= 0, top < buffer.lines.count else {
-            return
-        }
-        buffer.lines[top].isWrapped = false
-        let regionHeight = bottom - top + 1
-        if insertedAtTop, count < regionHeight {
-            let firstMovedRow = top + count
-            if firstMovedRow < buffer.lines.count {
-                buffer.lines[firstMovedRow].isWrapped = false
-            }
-        }
-        if bottom + 1 < buffer.lines.count {
-            buffer.lines[bottom + 1].isWrapped = false
-        }
     }
 
     //
@@ -8705,8 +8686,12 @@ open class Terminal {
         cursorStartsNewGrapheme = true
         let n = min (max (count, 1), rightMargin - at + 1)
 
-        for y in buffer.scrollTop...buffer.scrollBottom {
-            let line = buffer.lines [buffer.yBase + y]
+        let top = buffer.yBase + buffer.scrollTop
+        let bottom = buffer.yBase + buffer.scrollBottom
+        buffer.separateRows(before: top)
+        for row in top...bottom {
+            buffer.separateRows(before: row + 1)
+            let line = buffer.lines[row]
             if toLeft {
                 line.deletePackedCells(pos: at, n: n, rightMargin: rightMargin,
                                        fill: currentEraseBlankCell)
@@ -8714,12 +8699,6 @@ open class Terminal {
                 line.insertPackedCells(pos: at, n: n, rightMargin: rightMargin,
                                        fill: currentEraseBlankCell)
             }
-            line.isWrapped = false
-        }
-        // The row below the region must not continue a row that moved.
-        let below = buffer.yBase + buffer.scrollBottom + 1
-        if below < buffer.lines.count {
-            buffer.lines [below].isWrapped = false
         }
         updateRange (startLine: buffer.scrollTop, endLine: buffer.scrollBottom)
     }
@@ -10182,7 +10161,10 @@ open class Terminal {
                     let isURL = Terminal.ghosttyImplicitSchemeRegex?.firstMatch(
                         in: text, options: .anchored, range: NSRange(match, in: text)) != nil
                     let rest = NSRange(match.upperBound..<text.endIndex, in: text)
-                    guard isURL || Terminal.ghosttyImplicitPathBoundaryRegex?.firstMatch(
+                    // The path grammar allows single spaces inside names.
+                    // A wider gap separates fresh text from a leftover suffix.
+                    guard isURL || text[match.upperBound...].hasPrefix("  ") ||
+                        Terminal.ghosttyImplicitPathBoundaryRegex?.firstMatch(
                         in: text, options: .anchored, range: rest) != nil else { return false }
                 } else if !"\"')]>".unicodeScalars.contains(next) {
                     return false
@@ -10485,7 +10467,7 @@ open class Terminal {
         for row in startRow...endRow {
             let line = sourceLine(row)
             let limit = min(columnLimit, line.getTrimmedLength())
-            let checkCuts = includingClippedText && !line.truncatedAfter.isEmpty
+            let checkCuts = !line.truncatedAfter.isEmpty
             var col = 0
             while col < limit {
                 defer { col += 1 }
@@ -10504,8 +10486,12 @@ open class Terminal {
                 text.append(value)
                 roles.append(role)
                 let width = max(1, Int(cell.width))
-                if checkCuts && (col..<(col + width)).contains(where: line.truncatedAfter.contains) {
-                    cuts.insert(cells.count + 1)
+                if checkCuts {
+                    for column in col..<(col + width) {
+                        if let cut = line.truncatedAfter[column], includingClippedText || cut == .separated {
+                            cuts.insert(cells.count + 1)
+                        }
+                    }
                 }
                 cells.append(
                     GhosttyImplicitCellRef(
@@ -10532,8 +10518,16 @@ open class Terminal {
             return next.followsFullRow(sourceLine(row - 1), columns: cols)
         }
         let firstLine = buffer.lines[startRow]
-        var missingPrefix = firstLine.wrapCause == .lostPrefix || (includingClippedText && firstLine.isWrapped &&
-            (startRow == 0 || !sourceLine(startRow - 1).truncatedAfter.isEmpty || ambiguousSeam(before: startRow)))
+        // Eviction can leave a continuation at the start of the ring even
+        // when there was no explicit row shift to mark its missing prefix.
+        var missingPrefix = firstLine.wrapCause == .lostPrefix
+        if firstLine.isWrapped {
+            if startRow == 0 {
+                missingPrefix = true
+            } else if includingClippedText {
+                missingPrefix = !sourceLine(startRow - 1).truncatedAfter.isEmpty || ambiguousSeam(before: startRow)
+            }
+        }
         var missingSuffix = ambiguousSeam(before: endRow + 1)
         if !hasOneRole || !cuts.isEmpty {
             // Keep the target's role and stop at any text lost to resizing,

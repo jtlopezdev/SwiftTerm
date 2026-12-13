@@ -28,6 +28,30 @@ extension LinkLookupTests {
         #expect(destination(in: terminal, column: 1, row: 1) == nil)
     }
 
+    @Test(arguments: ["", "\u{1b}[2K"])
+    func rewritingTheFirstRowAfterEvictionStartsAFreshPath(erase: String) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: 3, scrollback: 0))
+        terminal.feed(text: "https://example.org/etc/hosts\r\nnext\r\nlast")
+        try #require(destination(in: terminal, column: 1) == nil)
+        terminal.feed(text: "\u{1b}[1;1H" + erase + "/var/fresh")
+        #expect(destination(in: terminal, column: 1) == "/var/fresh")
+        #expect(terminal.link(at: .screen(Position(col: 1, row: 0)), mode: .explicitAndImplicit) == "/var/fresh")
+    }
+
+    @Test(arguments: [1, 3])
+    func aRecycledRowOrInsertedPaddingCannotStartAFileLink(rows: Int) throws {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 19, rows: rows, scrollback: 0))
+        terminal.feed(text: "https://example.org/etc/hosts")
+        // A one-row buffer already recycled the host during the wrap.
+        // On a taller screen, shift the continuation right by one blank.
+        let row = rows == 1 ? 0 : 1
+        if rows > 1 { terminal.feed(text: "\u{1b}[2;3r\u{1b}[2;1H\u{1b}[1 A") }
+        let start = Position(col: row, row: row)
+        try #require(terminal.getText(start: start, end: Position(col: row + 10, row: row)) == "/etc/hosts")
+        #expect(destination(in: terminal, column: 2, row: row) == nil)
+        #expect(terminal.link(at: .screen(Position(col: 2, row: row)), mode: .explicitAndImplicit) == nil)
+    }
+
     @Test(arguments: ["\u{1b}[S", "\u{1b}[T", "\u{1b}[3;11H\n", "\u{1b}[2;11H\u{1b}M",
                       "\u{1b}[2;11H\u{1b}[L", "\u{1b}[2;11H\u{1b}[M",
                       "\u{1b}[2;11H\u{1b}[1 @", "\u{1b}[2;11H\u{1b}[1 A"], [17, 19])

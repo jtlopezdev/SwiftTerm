@@ -303,6 +303,17 @@ public final class Buffer {
         }
     }
 
+    /// A continuation at the start of the ring has lost its previous row.
+    /// Replacing its first cell starts fresh text, just as on a shifted row.
+    @inline(__always)
+    private func prepareForTextWrite(_ line: BufferLine) {
+        // A one-row screen can wrap into a newly recycled blank row.
+        if _x == 0 && _y == 0 && _yBase == 0 && line.isWrapped && line.hasContinuationText {
+            line.isWrapped = false
+        }
+        clearTextOverwrittenImagesFromLine(line)
+    }
+
     /// Removes inline images that normal terminal output replaces.
     /// Kitty placements are stored independently in the terminal core.
     func clearTextOverwrittenImagesFromLine(_ line: BufferLine) {
@@ -1367,7 +1378,7 @@ public final class Buffer {
             next.isWrapped = false
             return
         }
-        if let previous { previous.recordTruncation(at: previous.count) }
+        if let previous { previous.recordTruncation(at: previous.count, cause: .separated) }
         next.wrapCause = .lostPrefix
     }
 
@@ -1452,7 +1463,7 @@ public final class Buffer {
         let end = min (cut.fullLength, newCols)
         if end > cut.width {
             cut.line.copyFrom (cut.full, srcCol: cut.width, dstCol: cut.width, len: end - cut.width)
-            cut.line.truncatedAfter = cut.full.truncatedAfter.filter { $0 < end }
+            cut.line.truncatedAfter = cut.full.truncatedAfter.filter { $0.key < end }
             cut.line.restoreSemanticMarks (cut.marks, width: newCols)
         }
         if cut.fullLength <= newCols {
@@ -2300,7 +2311,7 @@ public final class Buffer {
             let available = right - _x + 1
             let runLen = min(available, bytes.endIndex - idx)
             let row = _lines[_y + _yBase]
-            clearTextOverwrittenImagesFromLine(row)
+            prepareForTextWrite(row)
             row.setPackedAsciiRun(bytes, sourceStart: idx, count: runLen, at: _x,
                                   styleID: styleID, payloadCode: payloadCode,
                                   semanticContentCode: semanticCode)
@@ -2351,7 +2362,7 @@ public final class Buffer {
             // and costs a retain and a release for each run.
             let x = _x
             _lines.withLine(_y + _yBase) { row in
-                clearTextOverwrittenImagesFromLine(row)
+                prepareForTextWrite(row)
                 row.setPackedAsciiRun(bytes, sourceStart: consumed, count: runLength,
                                       at: x, styleID: styleID, payloadCode: payloadCode,
                                       semanticContentCode: semanticCode)
@@ -2490,7 +2501,7 @@ public final class Buffer {
             guard end > consumed else { break }
             remainingColumns -= column - _x
             let row = _lines[_y + _yBase]
-            clearTextOverwrittenImagesFromLine(row)
+            prepareForTextWrite(row)
             row.setPackedScalarRun(
                 scalars, widths: widths, sourceStart: consumed, count: end - consumed,
                 columns: column - _x, at: _x, styleID: styleID,
@@ -2563,7 +2574,7 @@ public final class Buffer {
         }
 
         // Write current char to buffer and advance cursor.
-        clearTextOverwrittenImagesFromLine(bufferRow)
+        prepareForTextWrite(bufferRow)
         bufferRow.repairSeamsForWrite(at: _x, width: chWidth)
         bufferRow.setPackedCell(cell, at: _x)
         var last = _x

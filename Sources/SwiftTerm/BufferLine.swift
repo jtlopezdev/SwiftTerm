@@ -286,7 +286,10 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// Cells after which scrolling or resizing cut off text. The marks follow those
     /// cells through reflow, so joining the surviving pieces cannot invent
     /// a destination. A change elsewhere in the row leaves them alone.
-    var truncatedAfter = Set<Int>()
+    // Visible-text lookup still accepts the visible part of a resized row.
+    // A scroll that separated two rows invalidates the link for both lookups.
+    enum LinkCut { case clipped, separated }
+    var truncatedAfter = [Int: LinkCut]()
 
     var hasContinuationText: Bool { !truncatedAfter.isEmpty || getTrimmedLength() > 0 }
 
@@ -304,16 +307,13 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     /// Record the cut on the last retained glyph. Link lookup and reflow
     /// both skip trailing empty columns, including gaps left by cursor motion.
-    func recordTruncation(at width: Int) {
+    func recordTruncation(at width: Int, cause: LinkCut = .clipped) {
         guard width > 0 else { return }
         let length = getTrimmedLength(limit: width)
-        if length > 0 {
-            truncatedAfter.insert(length - 1)
-        } else if hasTextBeyond(width) {
-            // This row lost all its text. A fully erased row has no
-            // hidden text and leaves the following row independent.
-            truncatedAfter.insert(width - 1)
-        }
+        // A completely clipped row can still have a continuation.
+        guard length > 0 || hasTextBeyond(width) else { return }
+        let column = (length > 0 ? length : width) - 1
+        if truncatedAfter[column] != .separated { truncatedAfter[column] = cause }
     }
 
     @inline(__always)
@@ -881,15 +881,28 @@ public final class BufferLine: CustomDebugStringConvertible {
         if !truncatedAfter.isEmpty {
             // If insertion pushes the cut offscreen, the surviving cells
             // still have a missing suffix at the new right edge.
-            let lostEdge = delta > 0 && delta <= rightMargin - pos
-                && truncatedAfter.contains { $0 <= rightMargin && $0 > rightMargin - delta }
-            truncatedAfter = Set(truncatedAfter.compactMap(shiftedCell))
-            if lostEdge {
+            var shifted = [Int: LinkCut]()
+            var lostEdge: LinkCut?
+            for (column, cause) in truncatedAfter {
+                if let destination = shiftedCell(column) {
+                    shifted[destination] = cause
+                } else if delta > 0 && lostEdge != .separated {
+                    lostEdge = cause
+                }
+            }
+            truncatedAfter = shifted
+            if let lostEdge, delta <= rightMargin - pos {
                 // A wide character split by insertion becomes blank. Keep
                 // the cut on the last remaining glyph, before that padding.
                 let end = getTrimmedLength(limit: rightMargin + 1)
-                if end > pos + delta { truncatedAfter.insert(end - 1) }
+                if end > pos + delta && truncatedAfter[end - 1] != .separated {
+                    truncatedAfter[end - 1] = lostEdge
+                }
             }
+        }
+        // Inserted padding is not an authored separator before a path.
+        if pos == 0 && delta > 0 && delta <= rightMargin && wrapCause == .lostPrefix {
+            truncatedAfter[delta - 1] = .separated
         }
         if !semanticCommandCompletions.isEmpty {
             semanticCommandCompletions = semanticCommandCompletions.compactMap { completion in
@@ -913,7 +926,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// resizes. A zero-width line can hold no marks.
     func marksClampTo(width: Int) {
         if !truncatedAfter.isEmpty {
-            truncatedAfter = truncatedAfter.filter { $0 < width }
+            truncatedAfter = truncatedAfter.filter { $0.key < width }
         }
         // Reflow has already moved surviving cells. The remaining cells
         // outside the new width are truncated, along with their completions.
@@ -1189,9 +1202,9 @@ public final class BufferLine: CustomDebugStringConvertible {
         let source = srcCol..<(srcCol + len)
         let carriesPrefix = srcCol == 0 && src.wrapCause == .lostPrefix
         if !src.truncatedAfter.isEmpty || !truncatedAfter.isEmpty {
-            let cuts = src.truncatedAfter.filter(source.contains)
+            let cuts = src.truncatedAfter.filter { source.contains($0.key) }
             eraseCuts(in: dstCol..<(dstCol + len))
-            for cut in cuts { truncatedAfter.insert(dstCol + cut - srcCol) }
+            for (cut, cause) in cuts { truncatedAfter[dstCol + cut - srcCol] = cause }
         }
         if dstCol == 0 && len > 0 {
             if carriesPrefix { wrapCause = .lostPrefix }
@@ -1269,13 +1282,13 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     private func eraseCut(at column: Int) {
         if column == 0 && wrapValue == .lostPrefix { wrapValue = .none }
-        if !truncatedAfter.isEmpty { truncatedAfter.remove(column) }
+        if !truncatedAfter.isEmpty { truncatedAfter.removeValue(forKey: column) }
     }
 
     private func eraseCuts(in columns: Range<Int>) {
         if columns.contains(0) && wrapValue == .lostPrefix { wrapValue = .none }
         if !truncatedAfter.isEmpty {
-            truncatedAfter = truncatedAfter.filter { !columns.contains($0) }
+            truncatedAfter = truncatedAfter.filter { !columns.contains($0.key) }
         }
     }
 
