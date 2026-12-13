@@ -129,6 +129,64 @@ struct MacSelectedLinkTests {
         #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
     }
 
+    @Test(arguments: ["2K", "J"])
+    func aDisappearingContinuationCannotShortenTheVisibleLink(erase: String) throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 5)
+        view.render("https://example.org.test/file")
+        select(view, from: 8, to: 15)
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == ["https://example.org.test/file"])
+        view.requests.removeAll()
+        view.feed(text: "\u{1b}[?2026h\u{1b}[2;1H\u{1b}[\(erase)\u{1b}[?2026l")
+        try #require(view.getSelection() == "example")
+        try #require(view.renderOwner.inspection().rowTexts[1].contains(".test/file"))
+        expectNoLink(view)
+        view.frameTick()
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org"])
+    }
+
+    @Test(arguments: ["", " "])
+    func aDiscardedUrlPrefixDoesNotLeaveALocalFile(separator: String) throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 2)
+        view.changeScrollback(1)
+        view.render("https://example.org\(separator)/other/file")
+        let first = 1 + separator.count
+        view.setSelectionRange(start: Position(col: first, row: 1), end: Position(col: first + 5, row: 1))
+        try #require(view.hasSelectedLink)
+        view.render("\r\nnext\r\nlast")
+        view.scrollTo(row: 0)
+        view.frameTick()
+        try #require(view.getSelection() == "other")
+        try #require(view.visibleRowsText(0..<1).first?.hasPrefix(separator + "/other/file") == true)
+        try #require(view.withTerminal { $0.displayBuffer.linesTop == 1 && $0.displayBuffer.lines[0].isScreenEdgeWrapped })
+        if separator.isEmpty {
+            expectNoLink(view)
+        } else {
+            #expect(view.openSelectedLink())
+            #expect(view.requests.map(\.link) == ["/other/file"])
+        }
+    }
+
+    @Test func aDisappearingPrefixCannotTurnTheVisibleLinkIntoAFilePath() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 5)
+        view.render("https://example.org/other/file")
+        view.setSelectionRange(start: Position(col: 1, row: 1), end: Position(col: 6, row: 1))
+        try #require(view.openSelectedLink())
+        try #require(view.requests.map(\.link) == ["https://example.org/other/file"])
+        view.requests.removeAll()
+        view.feed(text: "\u{1b}[?2026h\u{1b}[1;1H\u{1b}[2K\u{1b}[?2026l")
+        try #require(view.getSelection() == "other")
+        try #require(view.renderOwner.inspection().rowTexts[0].contains("https://example.org"))
+        expectNoLink(view)
+        view.frameTick()
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["/other/file"])
+    }
+
     @Test(arguments: [false, true])
     func scaledRowsUseTheRenderedPositionOfEachLinkCell(explicit: Bool) throws {
         let view = pane("")

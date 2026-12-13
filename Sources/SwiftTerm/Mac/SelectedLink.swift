@@ -7,7 +7,12 @@ struct TerminalLinkFrame {
     private struct Row {
         let identity: BufferLine.RenderIdentity?
         let generation: UInt64
+        let isWrapped: Bool
         let visualColumns: [Int]?
+
+        func matches(_ line: BufferLine) -> Bool {
+            identity === line.renderIdentity && generation == line.generation
+        }
     }
 
     private let columns: Int
@@ -16,9 +21,22 @@ struct TerminalLinkFrame {
     init(_ snapshot: TerminalSnapshot) {
         columns = snapshot.cols
         rows = snapshot.rows.prefix(snapshot.rowCount).map {
-            Row(identity: $0.sourceIdentityToken, generation: $0.sourceGeneration,
+            Row(identity: $0.sourceIdentityToken, generation: $0.sourceGeneration, isWrapped: $0.line.isWrapped,
                 visualColumns: $0.bidiLayout?.logicalToVisualCol)
         }
+    }
+
+    /// An erase can remove a prefix, a suffix, or the wrap itself. Checking
+    /// only the new match would miss rows still visible in the old one.
+    func paragraphIsCurrent(at row: Int, in buffer: Buffer) -> Bool {
+        let index = row - buffer.yDisp
+        guard rows.indices.contains(index) else { return false }
+        var first = index
+        var last = index
+        while first > 0 && rows[first].isWrapped { first -= 1 }
+        while last + 1 < rows.count && rows[last + 1].isWrapped { last += 1 }
+        guard last < buffer.rows, buffer.yDisp + last < buffer.lines.count else { return false }
+        return (first...last).allSatisfy { rows[$0].matches(buffer.lines[buffer.yDisp + $0]) }
     }
 
     func contains(_ range: Range<Int>, row: Int, in buffer: Buffer) -> Bool {
@@ -26,8 +44,7 @@ struct TerminalLinkFrame {
         guard columns == buffer.cols, rows.indices.contains(index), index < buffer.rows else { return false }
         let source = rows[index]
         let line = buffer.lines[row]
-        guard source.identity === line.renderIdentity, source.generation == line.generation,
-              range.upperBound <= min(line.count, columns) else { return false }
+        guard source.matches(line), range.upperBound <= min(line.count, columns) else { return false }
         guard line.renderMode != .single else { return true }
         // Both halves of double-height lines are also double-width. Columns
         // are scaled after BiDi layout, so a logical prefix can be clipped.
@@ -110,12 +127,18 @@ extension TerminalView {
     private func selectsDetectedLinkLocked(_ match: Terminal.LinkMatch, rows: ClosedRange<Int>,
                                            frame: TerminalLinkFrame) -> Bool {
         terminal.terminalLock.preconditionLocked()
-        guard let start = match.rowRanges.first?.row, let end = match.rowRanges.last?.row,
-              match.rowRanges.count == end - start + 1,
-              start <= rows.lowerBound, end >= rows.upperBound else { return false }
+        let buffer = terminal.displayBuffer
+        guard let first = match.rowRanges.first, let end = match.rowRanges.last?.row,
+              match.rowRanges.count == end - first.row + 1,
+              first.row <= rows.lowerBound, end >= rows.upperBound,
+              frame.paragraphIsCurrent(at: match.row, in: buffer) else { return false }
+        // A lost URL prefix can turn a retained suffix into a file path.
+        if first.row == 0 && first.range.lowerBound == 0 && buffer.lines[0].isScreenEdgeWrapped {
+            return false
+        }
         return match.rowRanges.allSatisfy { part in
-            let line = terminal.displayBuffer.lines[part.row]
-            guard frame.contains(part.range, row: part.row, in: terminal.displayBuffer) else { return false }
+            let line = buffer.lines[part.row]
+            guard frame.contains(part.range, row: part.row, in: buffer) else { return false }
             if rows.contains(part.row) {
                 guard let columns = linkColumnsLocked(row: part.row),
                       columns.clamped(to: part.range) == columns else { return false }
