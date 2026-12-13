@@ -229,6 +229,66 @@ final class SearchTests {
         #expect(engine.find(term: "世界", startRow: 0, startCol: 0) == SearchResult(term: "世界", col: 6, row: 0, size: 4))
     }
 
+    @Test(arguments: [false, true])
+    func findAndHighlightsUseTheSameCellsAfterCursorMovement(regex: Bool) throws {
+        let terminal = makeTerminal(cols: 24, rows: 2)
+        // CUP forces two cells that form one Character in the joined string.
+        terminal.feed(text: "\u{d4e}\u{1b}[1;2Hq AB🙂B")
+        try #require(terminal.getCharData(col: 4, row: 0)?.getCharacter() == "B")
+        let options = SearchOptions(regex: regex)
+        let service = SearchService(terminal: terminal)
+        let expected = [4, 7].map { SearchResult(term: "B", col: $0, row: 0, size: 1) }
+        #expect(service.findAll(term: "B", options: options) == expected)
+        #expect(visible(terminal, "B", options: options)[0] == [4..<5, 7..<8])
+        #expect(service.findNext(term: "B", options: options) == expected.first)
+        #expect(service.findNext(term: "B", options: options) == expected.last)
+        #expect(service.findPrevious(term: "B", options: options) == expected.first)
+    }
+
+    @Test func findVisitsBothCellsOfASplitGraphemeInEitherDirection() {
+        let terminal = makeTerminal(cols: 12, rows: 2)
+        terminal.feed(text: "\u{d4e}\u{1b}[1;2HqX")
+        let service = SearchService(terminal: terminal)
+        let regex = SearchOptions(regex: true)
+        let matches = service.findAll(term: ".", options: regex)
+        #expect(matches.map(\.col) == [0, 1, 2])
+        for expected in matches {
+            #expect(service.findNext(term: ".", options: regex) == expected)
+        }
+        for expected in matches.dropLast().reversed() {
+            #expect(service.findPrevious(term: ".", options: regex) == expected)
+        }
+        let engine = SearchEngine(terminal: terminal, lineCache: SearchLineCache(terminal: terminal))
+        #expect(engine.find(term: "q", startRow: 0, startCol: 1, searchOptions: regex)?.col == 1)
+    }
+
+    @Test(arguments: ["e\u{301}", "\u{e9}"])
+    func findMeasuresTheMatchedTextInsteadOfTheQuery(_ query: String) {
+        let terminal = makeTerminal(cols: 16, rows: 3)
+        terminal.feed(text: "🙂\u{e9}Xe\u{301}X")
+        let service = SearchService(terminal: terminal)
+        let expected = [2, 4].map { SearchResult(term: query, col: $0, row: 0, size: 1) }
+        #expect(service.findAll(term: query) == expected)
+        #expect(visible(terminal, query)[0] == [2..<3, 4..<5])
+        #expect(service.findNext(term: query) == expected.first)
+        #expect(service.findNext(term: query) == expected.last)
+    }
+
+    @Test(arguments: ["界", "a"])
+    func aWideWrapOmitsOnlyAGenuineSpacer(_ first: String) {
+        let terminal = makeTerminal(cols: 10, rows: 3)
+        let label = first + "界next"
+        terminal.feed(text: "12345678" + label)
+        let service = SearchService(terminal: terminal)
+        let leading = SearchResult(term: first, col: 8, row: 0, size: first == "a" ? 1 : 2)
+        #expect(service.findNext(term: label) == SearchResult(term: label, col: 8, row: 0, size: 8))
+        #expect(service.findAll(term: first).first == leading)
+        #expect(visible(terminal, first)[0] == [8..<(8 + leading.size)])
+        let engine = SearchEngine(terminal: terminal, lineCache: SearchLineCache(terminal: terminal))
+        #expect(engine.find(term: "界next", startRow: 1, startCol: 0)
+                == SearchResult(term: "界next", col: 0, row: 1, size: 6))
+    }
+
     @Test func testSearchMapsMultiCharacterCellToItsFullColumnSpan() throws {
         let terminal = makeTerminal()
         let cache = SearchLineCache(terminal: terminal)
@@ -714,10 +774,14 @@ final class SearchTests {
             // Without whole-word filtering, the mid-Character regex match must
             // still be found consistently on Darwin and Linux.
             let regexOnly = SearchOptions(regex: true, wholeWord: false)
-            #expect(service.findNext(term: "foo", options: regexOnly)?.term == "foo")
-            #expect(service.findPrevious(term: "foo", options: regexOnly)?.term == "foo")
-            #expect(service.findAll(term: "foo", options: regexOnly).map(\.term) == ["foo"])
-            #expect(service.visibleMatches(term: "foo", options: regexOnly, firstRow: 0, rowCount: 1) == [[0..<3]])
+            // The prefix is in a separate cell. Columns 0..<3 would drop the final 'o'.
+            let cells = 1..<4
+            #expect(cells.compactMap { terminal.getCharData(col: $0, row: 0)?.getText() }.joined() == "foo")
+            let expected = SearchResult(term: "foo", col: 1, row: 0, size: 3)
+            #expect(service.findNext(term: "foo", options: regexOnly) == expected)
+            #expect(service.findPrevious(term: "foo", options: regexOnly) == expected)
+            #expect(service.findAll(term: "foo", options: regexOnly) == [expected])
+            #expect(service.visibleMatches(term: "foo", options: regexOnly, firstRow: 0, rowCount: 1) == [[cells]])
         }
 
         do {
