@@ -616,7 +616,7 @@ public final class Buffer {
         for col in 0..<line.count {
             let cell = line.packedCell(at: col)
             if cell.semanticContentCode >= 1 && cell.semanticContentCode <= 5 {
-                line.setPackedCell(cell.replacingSemanticContentCode(0), at: col)
+                line.setPackedCell(cell.replacingSemanticContentCode(0), at: col, replacesText: false)
             }
         }
     }
@@ -1185,9 +1185,10 @@ public final class Buffer {
                 // calls makeEmpty), making resize O(scrollback capacity). Empty slots
                 // are created on demand at the buffer's current cols, so they never
                 // need resizing here.
-                for i in 0..<lines.count {
-                    lines[i].resize(cols: newCols,
-                                    fill: defaultBlank)
+                // A page without reflow may still hold the wider original
+                // rows. Widening in steps must never cut their text.
+                for i in 0..<lines.count where lines[i].count < newCols {
+                    lines[i].resize(cols: newCols, fill: defaultBlank)
                 }
 
             }

@@ -3907,7 +3907,7 @@ extension CoreGraphicsPaintHost {
             let lineOrigin = CGPoint(x: 0, y: frame.height - lineOffset)
 #if os(macOS)
             let rowBounds = CGRect(origin: lineOrigin,
-                                   size: CGSize(width: cellDimension.width * CGFloat(snapshot.cols),
+                                   size: CGSize(width: min(bounds.width, cellDimension.width * CGFloat(snapshot.cols)),
                                                 height: cellHeight))
             if dirtyRect.contains(rowBounds) {
                 snapshotRow.painted = true

@@ -1131,11 +1131,12 @@ final class MetalTerminalRenderer {
     private let frameSemaphore = DispatchSemaphore(value: 1)
 #if os(macOS)
     private let pendingFrames = DispatchGroup()
-    private let completedContent = Locked<(ObjectIdentifier, UInt64)?>(nil)
+    private let completedContent = Locked<(ObjectIdentifier, UInt64, CGSize)?>(nil)
 
-    func hasDrawn(_ snapshot: TerminalSnapshot) -> Bool {
-        guard let last = completedContent.snapshot() else { return false }
-        return last == (ObjectIdentifier(snapshot), snapshot.contentVersion)
+    func drawnSize(of snapshot: TerminalSnapshot) -> CGSize? {
+        guard let (identity, version, size) = completedContent.snapshot(),
+              identity == ObjectIdentifier(snapshot), version == snapshot.contentVersion else { return nil }
+        return size
     }
 #if DEBUG
     typealias FrameCompletionDelay = @Sendable (@escaping @Sendable () -> Void) -> Void
@@ -1586,7 +1587,8 @@ final class MetalTerminalRenderer {
 #if os(macOS)
         let pendingFrames = self.pendingFrames
         let completedContent = self.completedContent
-        let submitted = (ObjectIdentifier(snapshot), snapshot.contentVersion)
+        let size = CGSize(width: drawableSize.width / scale, height: drawableSize.height / scale)
+        let submitted = (ObjectIdentifier(snapshot), snapshot.contentVersion, size)
         pendingFrames.enter()
 #if DEBUG
         let completionDelay = nextFrameCompletionDelayForTesting

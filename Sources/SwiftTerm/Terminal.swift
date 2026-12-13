@@ -10530,12 +10530,11 @@ open class Terminal {
             return nil
         }
 
-        // Narrowing a wrapped cursor paragraph discards columns between
-        // rows. Such a seam stays wrapped, but is no longer a screen edge.
+        // A soft wrap can also come from an erase or internal margin.
+        // Only an eviction or an actual cut makes a boundary uncertain.
         var missingPrefix = buffer.lines[startRow].isWrapped &&
-            (startRow == 0 || buffer.lines[startRow - 1].getTrimmedLength() > 0)
-        var missingSuffix = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
-            buffer.lines[endRow + 1].getTrimmedLength() > 0
+            (startRow == 0 || !sourceLine(startRow - 1).truncatedAfter.isEmpty)
+        var missingSuffix = false
         if !hasOneRole || !cuts.isEmpty {
             // Keep the target's role and stop at any text lost to resizing,
             // even if reflow put both sides of a cut on the same row.
@@ -10549,7 +10548,7 @@ open class Terminal {
                 end += 1
             }
             if first > 0 { missingPrefix = cuts.contains(first) }
-            if end < cells.count || cuts.contains(end) { missingSuffix = cuts.contains(end) }
+            missingSuffix = cuts.contains(end)
             cells = Array(cells[first..<end])
             targetIndex -= first
             // Read the characters again. An offset into `text` is not a

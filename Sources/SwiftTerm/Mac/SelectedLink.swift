@@ -16,9 +16,14 @@ struct TerminalLinkFrame {
     }
 
     private let columns: Int
+    private let viewport: CGRect
+    private let cell: CGSize
     private let rows: [Row]
 
-    init(_ snapshot: TerminalSnapshot, metal: Bool) {
+    init?(_ snapshot: TerminalSnapshot, viewport: CGRect, metal: Bool) {
+        guard let context = snapshot.renderContext, !viewport.isEmpty else { return nil }
+        self.viewport = viewport.intersection(CGRect(origin: .zero, size: context.viewBounds.size))
+        cell = context.cellDimension
         columns = snapshot.cols
         rows = snapshot.rows.prefix(snapshot.rowCount).map {
             let drawn = metal || $0.painted
@@ -48,12 +53,17 @@ struct TerminalLinkFrame {
         let source = rows[index]
         let line = buffer.lines[row]
         guard source.matches(line), range.upperBound <= min(line.count, columns) else { return false }
-        guard line.renderMode != .single else { return true }
-        // Both halves of double-height lines are also double-width. Columns
-        // are scaled after BiDi layout, so a logical prefix can be clipped.
-        let limit = columns / 2
-        guard let visual = source.visualColumns else { return range.upperBound <= limit }
-        return range.allSatisfy { visual.indices.contains($0) && (0..<limit).contains(visual[$0]) }
+        // DECCOLM can widen the grid without widening the view. Scaling
+        // applies after BiDi layout, including on double-height lines.
+        let scale = line.renderMode == .single ? 1 : 2
+        let width = cell.width * CGFloat(scale)
+        return range.allSatisfy { column in
+            if let map = source.visualColumns, !map.indices.contains(column) { return false }
+            let visual = source.visualColumns?[column] ?? column
+            let rect = CGRect(x: CGFloat(visual) * width, y: CGFloat(index) * cell.height,
+                              width: width, height: cell.height)
+            return (0..<(columns / scale)).contains(visual) && viewport.contains(rect)
+        }
     }
 }
 
@@ -74,7 +84,13 @@ extension TerminalView {
 
     private func selectedLink() -> (link: String, params: [String: String], isExplicit: Bool)? {
         // Never enter the render owner from inside the terminal lock.
-        guard let frame = renderOwner.linkFrame() else { return nil }
+        let area = CGRect(x: bounds.minX, y: bounds.minY,
+                          width: getEffectiveWidth(size: bounds.size), height: bounds.height)
+        let visible = visibleRect.intersection(area)
+        guard !visible.isEmpty else { return nil }
+        let viewport = CGRect(x: visible.minX - bounds.minX, y: bounds.maxY - visible.maxY,
+                              width: visible.width, height: visible.height)
+        guard let frame = renderOwner.linkFrame(viewport: viewport) else { return nil }
         return withTerminal { terminal in
             // While a frame is frozen the buffer can already contain a different destination.
             guard !terminal.synchronizedOutputActive,

@@ -148,11 +148,7 @@ struct MacSelectedLinkTests {
         #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
     }
 
-    @Test func preparingAMetalFrameDoesNotMakeItVisible() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
-        let view = pane("https://example.org")
-        select(view, from: 8, to: 15)
-        try #require(view.hasSelectedLink)
+    private func installMetal(in view: Probe, device: MTLDevice) throws -> MetalTerminalRenderer {
         let target = TerminalMetalLayerView(frame: view.bounds)
         target.renderDevice = device
         target.renderContentsScale = 1
@@ -160,6 +156,15 @@ struct MacSelectedLinkTests {
         let renderer = try MetalTerminalRenderer(target: target)
         renderer.waitForCompletionAfterCommit = true
         view.renderOwner.installMetalRenderer(renderer, needsExternalDraw: true)
+        return renderer
+    }
+
+    @Test func preparingAMetalFrameDoesNotMakeItVisible() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let view = pane("https://example.org")
+        select(view, from: 8, to: 15)
+        try #require(view.hasSelectedLink)
+        let renderer = try installMetal(in: view, device: device)
         defer { _ = view.renderOwner.removeMetalRenderer() }
         view.feed(text: ".test/file")
         try #require(view.refreshSnapshotForMetal())
@@ -170,6 +175,38 @@ struct MacSelectedLinkTests {
         view.renderOwner.renderMetal()
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
+    }
+
+    @Test(arguments: [true, false])
+    func theViewCanBeNarrowerThanTheProgramGrid(metal: Bool) throws {
+        let view = pane("")
+        if metal {
+            guard let device = MTLCreateSystemDefaultDevice() else { return }
+            _ = try installMetal(in: view, device: device)
+        }
+        defer { if metal { _ = view.renderOwner.removeMetalRenderer() } }
+        let prefix = "https://example.org"
+        let url = prefix + "/" + String(repeating: "a", count: 90) + "/hidden"
+        let label = String(repeating: " ", count: 110)
+            + "\u{1b}]8;;\(prefix)\u{7}example\u{1b}]8;;\u{7}"
+        try #require(CGFloat(url.count) * view.cellDimension.width > view.bounds.width)
+        for link in [url, label, prefix] {
+            view.feed(text: "\u{1b}[?40h\u{1b}[?3h" + link)
+            try #require(view.withTerminal { $0.cols == 132 })
+            if metal {
+                try #require(view.refreshSnapshotForMetal())
+                view.renderOwner.renderMetal()
+            } else {
+                view.paint()
+            }
+            try #require(view.findNext("example"))
+            if link != prefix {
+                expectNoLink(view)
+            } else {
+                #expect(view.openSelectedLink())
+                #expect(view.requests.map(\.link) == [prefix])
+            }
+        }
     }
 
     @Test(arguments: ["2K", "J"])
@@ -611,6 +648,47 @@ struct MacSelectedLinkTests {
         select(view, from: 8, to: 11)
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org/a"])
+    }
+
+    @Test func erasingASoftWrapAllowsANewStandaloneURL() throws {
+        let view = pane("")
+        let url = "https://example.org"
+        view.resize(cols: 24, rows: 5)
+        view.render("abcdefghijklmnopqrstuvwxyz")
+        view.render("\u{1b}[1;1H\u{1b}[2K" + url)
+        try #require(view.findNext("example"))
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == [url])
+    }
+
+    @Test func removingPromptTagsDoesNotMakeACutDestinationWhole() throws {
+        let view = pane("")
+        view.resize(cols: 40, rows: 5)
+        view.render("\u{1b}]133;A\u{7}>\u{1b}]133;B\u{7}\r\nhttps://example.org.test/file")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.paint()
+        try #require(view.findNext("example"))
+        expectNoLink(view)
+        view.render("\u{1b}[1;1H\u{1b}]133;N\u{7}\r\n")
+        try #require(view.findNext("example"))
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
+    @Test func wideningTheAlternateScreenInStepsPreservesTheDestination() throws {
+        let url = "https://example.org.test/file"
+        let view = resizedAlternateScreen(url, from: 40, to: 16)
+        for width in [19, 24, 40] {
+            view.resize(cols: width, rows: 5)
+            view.paint()
+            try #require(view.findNext("example"))
+            if width < url.count {
+                expectNoLink(view)
+            } else {
+                #expect(view.openSelectedLink())
+                #expect(view.requests.map(\.link) == [url])
+            }
+        }
     }
 
     @Test(arguments: [19, 20])

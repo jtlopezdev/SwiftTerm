@@ -364,10 +364,10 @@ public final class BufferLine: CustomDebugStringConvertible {
     }
 
     @inline(__always)
-    func setPackedCell(_ cell: PackedCell, at index: Int) {
+    func setPackedCell(_ cell: PackedCell, at index: Int, replacesText: Bool = true) {
         let target = min(index, storage.count - 1)
         storage.setRawCell(cell, at: target)
-        if !truncatedAfter.isEmpty { truncatedAfter.remove(target) }
+        if replacesText && !truncatedAfter.isEmpty { truncatedAfter.remove(target) }
         if target >= usedLength { usedLength = target &+ 1 }
         if target < usedStart { usedStart = target }
         bump()
