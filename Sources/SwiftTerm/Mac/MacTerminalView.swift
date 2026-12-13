@@ -1729,7 +1729,10 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
     }
 
     open override func hitTest(_ point: NSPoint) -> NSView? {
-        if scrollerStyle == .overlay, !scroller.isHidden, scroller.frame.contains(point) {
+        // AppKit supplies a point in the parent's coordinates. The scroller's
+        // frame is local to the terminal, which can be inset inside a pane.
+        if scrollerStyle == .overlay, !scroller.isHiddenOrHasHiddenAncestor,
+           scroller.frame.contains(convert(point, from: superview)) {
             return scroller
         }
         return super.hitTest(point)
