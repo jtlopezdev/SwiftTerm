@@ -18,11 +18,14 @@ struct TerminalLinkFrame {
     private let columns: Int
     private let rows: [Row]
 
-    init(_ snapshot: TerminalSnapshot) {
+    init(_ snapshot: TerminalSnapshot, metal: Bool) {
         columns = snapshot.cols
         rows = snapshot.rows.prefix(snapshot.rowCount).map {
-            Row(identity: $0.sourceIdentityToken, generation: $0.sourceGeneration, isWrapped: $0.line.isWrapped,
-                visualColumns: $0.bidiLayout?.logicalToVisualCol)
+            let drawn = metal || $0.painted
+            return Row(identity: drawn ? $0.sourceIdentityToken : nil,
+                       generation: $0.sourceGeneration,
+                       isWrapped: drawn ? $0.line.isWrapped : $0.paintedWrap,
+                       visualColumns: $0.bidiLayout?.logicalToVisualCol)
         }
     }
 

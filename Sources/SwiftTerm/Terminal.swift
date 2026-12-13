@@ -10483,6 +10483,7 @@ open class Terminal {
         var text = ""
         var cells: [GhosttyImplicitCellRef] = []
         var roles: [UInt8] = []
+        var cuts = Set<Int>()
         cells.reserveCapacity((endRow - startRow + 1) * cols)
         roles.reserveCapacity((endRow - startRow + 1) * cols)
         var targetIndex: Int?
@@ -10491,6 +10492,7 @@ open class Terminal {
         for row in startRow...endRow {
             let line = sourceLine(row)
             let limit = min(columnLimit, line.getTrimmedLength())
+            let checkCuts = includingClippedText && !line.truncatedAfter.isEmpty
             var col = 0
             while col < limit {
                 defer { col += 1 }
@@ -10508,11 +10510,15 @@ open class Terminal {
                 }
                 text.append(value)
                 roles.append(role)
+                let width = max(1, Int(cell.width))
+                if checkCuts && (col..<(col + width)).contains(where: line.truncatedAfter.contains) {
+                    cuts.insert(cells.count + 1)
+                }
                 cells.append(
                     GhosttyImplicitCellRef(
                         row: row,
                         col: col,
-                        width: max(1, Int(cell.width)),
+                        width: width,
                         utf16Count: value.utf16.count
                     )
                 )
@@ -10528,24 +10534,22 @@ open class Terminal {
         // rows. Such a seam stays wrapped, but is no longer a screen edge.
         var missingPrefix = buffer.lines[startRow].isWrapped &&
             (startRow == 0 || buffer.lines[startRow - 1].getTrimmedLength() > 0)
-        // Inspect the row that supplies the text, including a saved tail.
-        // A previous row's cut does not mean the final row also lost text.
-        let cutAfter = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
+        var missingSuffix = endRow + 1 < buffer.lines.count && buffer.lines[endRow + 1].isWrapped &&
             buffer.lines[endRow + 1].getTrimmedLength() > 0
-        var missingSuffix = sourceLine(endRow).hasTruncatedText || cutAfter
-        if !hasOneRole {
-            // Keep only the cells around the target that have its role.
+        if !hasOneRole || !cuts.isEmpty {
+            // Keep the target's role and stop at any text lost to resizing,
+            // even if reflow put both sides of a cut on the same row.
             let role = roles[targetIndex]
             var first = targetIndex
-            while first > 0 && roles[first - 1] == role {
+            while first > 0 && !cuts.contains(first) && roles[first - 1] == role {
                 first -= 1
             }
             var end = targetIndex + 1
-            while end < roles.count && roles[end] == role {
+            while end < roles.count && !cuts.contains(end) && roles[end] == role {
                 end += 1
             }
-            if first > 0 { missingPrefix = false }
-            if end < cells.count { missingSuffix = false }
+            if first > 0 { missingPrefix = cuts.contains(first) }
+            if end < cells.count || cuts.contains(end) { missingSuffix = cuts.contains(end) }
             cells = Array(cells[first..<end])
             targetIndex -= first
             // Read the characters again. An offset into `text` is not a

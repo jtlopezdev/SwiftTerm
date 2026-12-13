@@ -274,15 +274,10 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// copying their cells.
     var contentGeneration: UInt64 { _generation & (BufferLine.renderOnlyStep - 1) }
 
-    /// The cursor paragraph is cut instead of reflowed. Losing a suffix
-    /// can turn a URL into another URL. Remember the cut through resizes,
-    /// until the program replaces this content or the row is recycled.
-    private var truncatedGeneration: UInt64?
-    var hasTruncatedText: Bool { truncatedGeneration == contentGeneration }
-
-    func markTextTruncated() {
-        truncatedGeneration = contentGeneration
-    }
+    /// Cells after which a resize discarded text. The marks follow those
+    /// cells through reflow, so joining the surviving pieces cannot invent
+    /// a destination. A change elsewhere in the row leaves them alone.
+    var truncatedAfter = Set<Int>()
 
     @inline(__always)
     private func bump() { _generation &+= 1 }
@@ -337,7 +332,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         usedLength = other.usedLength
         usedStart = other.usedStart
         tailBlankCell = other.tailBlankCell
-        if other.hasTruncatedText { markTextTruncated() }
+        truncatedAfter = other.truncatedAfter
     }
 
     /// Returns the number of CharData cells in this row
@@ -684,6 +679,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     @inline(__always)
     private func clearCellState(with empty: PackedCell) {
         assertTailIsBlank()
+        if !truncatedAfter.isEmpty { truncatedAfter.removeAll() }
         if empty != tailBlankCell || (usedStart == 0 && usedLength == storage.count) {
             storage.fill(with: empty)
         } else if usedStart < usedLength {
@@ -843,6 +839,9 @@ public final class BufferLine: CustomDebugStringConvertible {
             guard destination >= pos, destination <= rightMargin else { return nil }
             return destination
         }
+        if !truncatedAfter.isEmpty {
+            truncatedAfter = Set(truncatedAfter.compactMap(shiftedCell))
+        }
         if !semanticCommandCompletions.isEmpty {
             semanticCommandCompletions = semanticCommandCompletions.compactMap { completion in
                 guard let column = shiftedCell(completion.column) else { return nil }
@@ -864,6 +863,9 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// Clamps every mark column into the line's content width, for shrinking
     /// resizes. A zero-width line can hold no marks.
     func marksClampTo(width: Int) {
+        if !truncatedAfter.isEmpty {
+            truncatedAfter = truncatedAfter.filter { $0 < width }
+        }
         // Reflow has already moved surviving cells. The remaining cells
         // outside the new width are truncated, along with their completions.
         if !semanticCommandCompletions.isEmpty {
@@ -928,6 +930,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         let length = storage.count
         let idx = min(end, length)
         if start < idx {
+            eraseCuts(in: start..<idx)
             storage.fill(with: fill, in: start..<idx)
         }
         noteWritten(from: start, upTo: idx)
@@ -955,11 +958,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         let changesContent = cols < len
             ? (cols..<len).contains { storage.rawCell(at: $0) != PackedCell() }
             : fill != PackedCell()
-        let truncated = hasTruncatedText || (changesContent && hasTextBeyond(cols))
-        defer {
-            changesContent ? bump() : bumpRenderOnly()
-            if truncated { markTextTruncated() }
-        }
+        defer { changesContent ? bump() : bumpRenderOnly() }
 
         storage = storage.resized(to: cols, fill: fill)
         if cols < len {
@@ -975,6 +974,7 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     func fill(with packed: PackedCell)
     {
+        if !truncatedAfter.isEmpty { truncatedAfter.removeAll() }
         storage.fill(with: packed)
         invalidateUsedLength()
         bump()
@@ -993,6 +993,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     func fill(with packed: PackedCell, atCol: Int, len: Int)
     {
         let columns = atCol..<(atCol + len)
+        eraseCuts(in: columns)
         storage.fill(with: packed, in: columns)
         // The margin-scroll paths blank the exposed row after moving cells.
         // Any command prompt left in that rectangle has been discarded.
@@ -1027,6 +1028,7 @@ public final class BufferLine: CustomDebugStringConvertible {
             }
         }
         wrapCause = line.wrapCause
+        truncatedAfter = line.truncatedAfter
         semanticMarks = line.semanticMarks
         semanticCommandCompletions = line.semanticCommandCompletions
         semanticHardContinuationGroup = line.semanticHardContinuationGroup
@@ -1137,7 +1139,13 @@ public final class BufferLine: CustomDebugStringConvertible {
         // shuffle cell ranges between line objects through this call, and a
         // mark's row is wherever its cells went: this moves marks, it never
         // authors them. Marks outside the copied range stay where they are.
-        moveSemanticCommandCompletions(from: src, columns: srcCol..<(srcCol + len), to: dstCol)
+        let source = srcCol..<(srcCol + len)
+        if !src.truncatedAfter.isEmpty || !truncatedAfter.isEmpty {
+            let cuts = src.truncatedAfter.filter(source.contains)
+            eraseCuts(in: dstCol..<(dstCol + len))
+            for cut in cuts { truncatedAfter.insert(dstCol + cut - srcCol) }
+        }
+        moveSemanticCommandCompletions(from: src, columns: source, to: dstCol)
         let moved = src.semanticMarks.filter { $0.column >= srcCol && $0.column < srcCol + len }
         // Snapshot the live origin before the marks move, so a same-kind
         // collision can be resolved by liveness rather than position. Skipped
@@ -1200,6 +1208,12 @@ public final class BufferLine: CustomDebugStringConvertible {
             }
         }
         bump()
+    }
+
+    private func eraseCuts(in columns: Range<Int>) {
+        if !truncatedAfter.isEmpty {
+            truncatedAfter = truncatedAfter.filter { !columns.contains($0) }
+        }
     }
 
     private func moveSemanticCommandCompletions(from src: BufferLine,

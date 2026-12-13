@@ -1218,8 +1218,7 @@ public final class Buffer {
                 for _ in (newRows..<rows).reversed () {
                     if lines.count > newRows + yBase {
                         if lines.count > yBase + self.y + 1 {
-                            // The line is a blank line below the cursor, remove it
-                            lines.pop ()
+                            removeRowBelowCursor()
                         } else {
                             // The line is the cursor, scroll down
                             yBase += 1
@@ -1270,6 +1269,7 @@ public final class Buffer {
             if cols > newCols {
                 keepCursorLineTail (newCols: newCols, cursorColumns: cursorColumns,
                                     savedColumns: savedOnCursorLine ? savedColumns : nil)
+                recordCursorRowCuts(at: newCols)
                 // Trim the end of the line off if cols shrunk
                 // lines.count, not lines.maxLength (see the widen loop above).
                 for i in 0..<lines.count {
@@ -1343,6 +1343,30 @@ public final class Buffer {
     }
     private var cutCursorLine: CutCursorLine? = nil
 
+    /// Only the cursor paragraph skips reflow. Cells beyond the new
+    /// width in other rows have already been moved into continuation rows.
+    private func recordCursorRowCuts(at width: Int) {
+        var row = yBase + y
+        guard width > 0, row >= 0, row < lines.count else { return }
+        while row > 0 && lines[row].isWrapped { row -= 1 }
+        repeat {
+            let line = lines[row]
+            if line.hasTextBeyond(width) { line.truncatedAfter.insert(width - 1) }
+            row += 1
+        } while row < lines.count && lines[row].isWrapped
+    }
+
+    private func removeRowBelowCursor() {
+        let last = lines.count - 1
+        if last > 0, lines[last].isWrapped,
+           !lines[last].truncatedAfter.isEmpty || lines[last].getTrimmedLength() > 0 {
+            let previous = lines[last - 1]
+            let end = previous.getTrimmedLength()
+            if end > 0 { previous.truncatedAfter.insert(end - 1) }
+        }
+        lines.pop()
+    }
+
     /// A cursor move can temporarily prevent restoration without changing
     /// the destination. As long as the cells match, include the hidden tail.
     func retainedLine(at row: Int) -> BufferLine {
@@ -1413,12 +1437,13 @@ public final class Buffer {
         let end = min (cut.fullLength, newCols)
         if end > cut.width {
             cut.line.copyFrom (cut.full, srcCol: cut.width, dstCol: cut.width, len: end - cut.width)
+            cut.line.truncatedAfter = cut.full.truncatedAfter.filter { $0 < end }
             cut.line.restoreSemanticMarks (cut.marks, width: newCols)
         }
         if cut.fullLength <= newCols {
             cutCursorLine = nil
         } else {
-            cut.line.markTextTruncated()
+            cut.line.truncatedAfter.insert(newCols - 1)
             cutCursorLine?.width = newCols
             cutCursorLine?.generation = cut.line.generation
         }
@@ -2097,7 +2122,7 @@ public final class Buffer {
                 if yBase == 0 {
                     if self.y < newRows - 1 {
                         self.y += 1
-                        lines.pop ()
+                        removeRowBelowCursor()
                     } else {
                         yBase += 1
                         yDisp += 1

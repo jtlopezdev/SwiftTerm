@@ -3905,6 +3905,15 @@ extension CoreGraphicsPaintHost {
             let renderMode = snapshotRow.line.renderMode
             let lineOffset = calcLineOffset(forRow: row)
             let lineOrigin = CGPoint(x: 0, y: frame.height - lineOffset)
+#if os(macOS)
+            let rowBounds = CGRect(origin: lineOrigin,
+                                   size: CGSize(width: cellDimension.width * CGFloat(snapshot.cols),
+                                                height: cellHeight))
+            if dirtyRect.contains(rowBounds) {
+                snapshotRow.painted = true
+                snapshotRow.paintedWrap = snapshotRow.line.isWrapped
+            }
+#endif
 
             switch renderMode {
             case .single:

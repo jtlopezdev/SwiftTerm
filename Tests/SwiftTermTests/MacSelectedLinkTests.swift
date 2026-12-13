@@ -1,5 +1,6 @@
 #if os(macOS) && !SWIFTTERM_EMBEDDED
 import AppKit
+import Metal
 import Testing
 
 @testable import SwiftTerm
@@ -12,7 +13,20 @@ struct MacSelectedLinkTests {
 
         func render(_ text: String) {
             feed(text: text)
+            paint()
+        }
+
+        func paint() {
             frameTick()
+            guard let image = bitmapImageRepForCachingDisplay(in: bounds),
+                  let context = NSGraphicsContext(bitmapImageRep: image) else {
+                Issue.record("Could not draw the terminal")
+                return
+            }
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = context
+            draw(bounds)
         }
 
         override func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
@@ -122,9 +136,38 @@ struct MacSelectedLinkTests {
         let frozen = view.renderOwner.inspection()
         try #require(frozen.rowTexts.first?.contains(".test/file") == false)
         expectNoLink(view)
+        view.bidiHostPolicy = .respectTerminal
+        try #require(view.renderOwner.inspection().rowTexts.first?.contains(".test/file") == true)
+        expectNoLink(view)
         view.frameTick()
+        expectNoLink(view)
+        view.paint()
         try #require(view.renderOwner.inspection().rowTexts.first?.contains(".test/file") == true)
         #expect(view.hasSelectedLink)
+        #expect(view.openSelectedLink())
+        #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
+    }
+
+    @Test func preparingAMetalFrameDoesNotMakeItVisible() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let view = pane("https://example.org")
+        select(view, from: 8, to: 15)
+        try #require(view.hasSelectedLink)
+        let target = TerminalMetalLayerView(frame: view.bounds)
+        target.renderDevice = device
+        target.renderContentsScale = 1
+        target.renderDrawableSize = view.bounds.size
+        let renderer = try MetalTerminalRenderer(target: target)
+        renderer.waitForCompletionAfterCommit = true
+        view.renderOwner.installMetalRenderer(renderer, needsExternalDraw: true)
+        defer { _ = view.renderOwner.removeMetalRenderer() }
+        view.feed(text: ".test/file")
+        try #require(view.refreshSnapshotForMetal())
+        expectNoLink(view)
+        renderer.render(acquiredFrame: nil)
+        expectNoLink(view)
+        try #require(view.refreshSnapshotForMetal())
+        view.renderOwner.renderMetal()
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
     }
@@ -142,7 +185,7 @@ struct MacSelectedLinkTests {
         try #require(view.getSelection() == "example")
         try #require(view.renderOwner.inspection().rowTexts[1].contains(".test/file"))
         expectNoLink(view)
-        view.frameTick()
+        view.paint()
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org"])
     }
@@ -164,7 +207,7 @@ struct MacSelectedLinkTests {
         view.requests.removeAll()
         view.render("\r\nnext\r\nlast")
         view.scrollTo(row: 0)
-        view.frameTick()
+        view.paint()
         try #require(view.getSelection() == "other")
         try #require(view.visibleRowsText(moreRows..<(moreRows + 1)).first?.contains("/other/file") == true)
         try #require(view.withTerminal { $0.displayBuffer.linesTop == 1 && $0.displayBuffer.lines[0].isScreenEdgeWrapped })
@@ -187,7 +230,7 @@ struct MacSelectedLinkTests {
         try #require(view.openSelectedLink())
         view.render("\r\nnext\r\nlast")
         view.scrollTo(row: 0)
-        view.frameTick()
+        view.paint()
         try #require(view.getSelection() == selected)
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == [link, link])
@@ -216,7 +259,7 @@ struct MacSelectedLinkTests {
         try #require(view.getSelection() == "other")
         try #require(view.renderOwner.inspection().rowTexts[0].contains("https://example.org"))
         expectNoLink(view)
-        view.frameTick()
+        view.paint()
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["/other/file"])
     }
@@ -236,12 +279,12 @@ struct MacSelectedLinkTests {
         view.resize(cols: 19, rows: 2)
         view.render("head\r\nhttps://example.org.test/file")
         view.scrollTo(row: 0)
-        view.frameTick()
+        view.paint()
         view.setSelectionRange(start: Position(col: 8, row: 1), end: Position(col: 15, row: 1))
         try #require(view.accessibilitySelectedText() == "example")
         expectNoLink(view)
         view.scrollTo(row: 1)
-        view.frameTick()
+        view.paint()
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org.test/file"])
     }
@@ -251,15 +294,15 @@ struct MacSelectedLinkTests {
         view.resize(cols: 19, rows: 2)
         view.render("\u{1b}]8;;https://example.org\u{7}link\u{1b}]8;;\u{7}\r\n2\r\n3")
         view.scrollTo(row: 0)
-        view.frameTick()
+        view.paint()
         select(view, from: 0, to: 4)
         try #require(view.hasSelectedLink)
         view.scrollTo(row: 1)
-        view.frameTick()
+        view.paint()
         try #require(view.getSelection() == "link" && view.accessibilitySelectedText() == nil)
         expectNoLink(view)
         view.scrollTo(row: 0)
-        view.frameTick()
+        view.paint()
         #expect(view.hasSelectedLink)
     }
 
@@ -304,7 +347,7 @@ struct MacSelectedLinkTests {
         view.render(prompt + url)
         for width in [19, 24, 40] {
             view.withTerminal { $0.resize(cols: width + start, rows: 5) }
-            view.frameTick()
+            view.paint()
             select(view, from: start + 8, to: start + 15)
             try #require(view.getSelection() == "example")
             if width < url.count {
@@ -323,7 +366,7 @@ struct MacSelectedLinkTests {
         view.resize(cols: 40, rows: 5)
         view.render(url + "\u{1b}[1;3H")
         view.withTerminal { $0.resize(cols: 19, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         expectNoLink(view)
         view.render(move)
@@ -332,7 +375,7 @@ struct MacSelectedLinkTests {
         view.render("\u{1b}[1;3H")
         expectNoLink(view)
         view.withTerminal { $0.resize(cols: 40, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == [url])
@@ -350,7 +393,7 @@ struct MacSelectedLinkTests {
             view.render("\u{1b}[2;1H")
             view.withTerminal { $0.resize(cols: 40, rows: 5) }
         }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         try #require(view.getSelection() == "example")
         expectNoLink(view)
@@ -369,7 +412,7 @@ struct MacSelectedLinkTests {
             $0.resize(cols: 19, rows: 5)
             $0.clearScrollback()
         }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         try #require(view.getSelection() == "example")
         expectNoLink(view)
@@ -381,7 +424,7 @@ struct MacSelectedLinkTests {
         view.resize(cols: 40, rows: 5)
         view.render(url + "\r\nbelow")
         view.withTerminal { $0.resize(cols: 19, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         try #require(view.getSelection() == "example")
         #expect(view.openSelectedLink())
@@ -394,7 +437,7 @@ struct MacSelectedLinkTests {
         view.resize(cols: 24, rows: 5)
         view.render(String(repeating: "a", count: 24) + " " + url)
         view.withTerminal { $0.resize(cols: 20, rows: 5) }
-        view.frameTick()
+        view.paint()
         view.setSelectionRange(start: Position(col: 9, row: 1), end: Position(col: 16, row: 1))
         try #require(view.getSelection() == "example")
         #expect(view.openSelectedLink())
@@ -411,7 +454,7 @@ struct MacSelectedLinkTests {
         try #require(view.requests.map(\.link) == [url])
         view.requests.removeAll()
         view.withTerminal { $0.resize(cols: 24, rows: 5) }
-        view.frameTick()
+        view.paint()
         view.setSelectionRange(start: Position(col: 11, row: 1), end: Position(col: 18, row: 1))
         try #require(view.getSelection() == "example")
         expectNoLink(view)
@@ -426,13 +469,50 @@ struct MacSelectedLinkTests {
         try #require(view.requests.map(\.link) == ["https://example.org.test/other/file"])
         view.requests.removeAll()
         view.withTerminal { $0.resize(cols: 19, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         try #require(view.getSelection() == "example")
         expectNoLink(view)
         view.requests.removeAll()
         view.setSelectionRange(start: Position(col: 1, row: 1), end: Position(col: 6, row: 1))
         try #require(view.getSelection() == "other")
+        expectNoLink(view)
+    }
+
+    @Test(arguments: [true, false])
+    func reflowCannotTurnAClippedUrlIntoAnotherDestination(join: Bool) throws {
+        let view = pane("")
+        view.resize(cols: join ? 24 : 40, rows: 5)
+        view.render("https://example.org.test/other/file")
+        view.withTerminal { $0.resize(cols: 19, rows: 5) }
+        view.render("\u{1b}[3;1H")
+        view.withTerminal { $0.resize(cols: join ? 40 : 16, rows: 5) }
+        view.paint()
+        try #require(view.findNext("example"))
+        view.paint()
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
+    @Test func discardingAWrappedRowBelowTheCursorCannotShortenAUrl() throws {
+        let view = pane("")
+        view.resize(cols: 19, rows: 5)
+        view.render("\u{1b}[4;1Hhttps://example.org.test/file\u{1b}[4;1H")
+        view.withTerminal { $0.resize(cols: 19, rows: 4) }
+        view.paint()
+        view.setSelectionRange(start: Position(col: 8, row: 3), end: Position(col: 15, row: 3))
+        try #require(view.getSelection() == "example")
+        expectNoLink(view)
+    }
+
+    @Test func changingTextBeforeAClippedUrlCannotShortenItsDestination() throws {
+        let view = pane("")
+        view.resize(cols: 40, rows: 5)
+        view.render("A https://example.org.test/file")
+        view.withTerminal { $0.resize(cols: 21, rows: 5) }
+        view.render("\rB")
+        select(view, from: 10, to: 17)
+        try #require(view.getSelection() == "example")
         expectNoLink(view)
     }
 
@@ -447,7 +527,7 @@ struct MacSelectedLinkTests {
         try #require(view.requests.map(\.link) == ["https://example.org.net"])
         view.requests.removeAll()
         view.withTerminal { $0.resize(cols: 20, rows: 5) }
-        view.frameTick()
+        view.paint()
         view.setSelectionRange(start: start, end: end)
         try #require(view.getSelection() == "example")
         expectNoLink(view)
@@ -462,7 +542,7 @@ struct MacSelectedLinkTests {
         try #require(view.requests.map(\.link) == ["/tmp/new file.txt"])
         view.requests.removeAll()
         view.withTerminal { $0.resize(cols: 9, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 2, to: 5)
         try #require(view.getSelection() == "mp/")
         expectNoLink(view)
@@ -473,7 +553,7 @@ struct MacSelectedLinkTests {
         view.resize(cols: 24, rows: 5)
         view.render("https://example.org text after the link")
         view.withTerminal { $0.resize(cols: 20, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         #expect(view.openSelectedLink())
         #expect(view.requests.map(\.link) == ["https://example.org"])
@@ -484,7 +564,7 @@ struct MacSelectedLinkTests {
         view.resize(cols: 40, rows: 5)
         view.render("https://example.org and more text")
         view.withTerminal { $0.resize(cols: 19, rows: 5) }
-        view.frameTick()
+        view.paint()
         select(view, from: 8, to: 15)
         try #require(view.openSelectedLink())
         view.render("\r\u{1b}[Khttps://changed.org")
@@ -498,7 +578,7 @@ struct MacSelectedLinkTests {
         view.resize(cols: from, rows: 5)
         view.render("\u{1b}[?1049h" + text)
         view.resize(cols: to, rows: 5)
-        view.frameTick()
+        view.paint()
         return view
     }
 
@@ -539,7 +619,7 @@ struct MacSelectedLinkTests {
         try #require(view.requests.map(\.link) == [path])
         view.requests.removeAll()
         view.resize(cols: narrow, rows: 5)
-        view.frameTick()
+        view.paint()
         view.setSelectionRange(start: start, end: end)
         expectNoLink(view)
     }
