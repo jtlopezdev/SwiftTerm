@@ -206,9 +206,7 @@ final class SearchService {
         if let countedMatches, countedMatches.term == term, countedMatches.options == options, countedMatches.limit == limit {
             results = countedMatches.results
         } else {
-            // One more than the limit tells "exactly the limit" from "more".
-            let probeCount = limit == .max ? limit : limit + 1
-            results = engine.findAll(term: term, searchOptions: options, limit: probeCount)
+            results = engine.findAll(term: term, searchOptions: options, limit: limit, probingForMore: true)
             countedMatches = (term, options, limit, results)
         }
         let total = min(results.count, limit)
@@ -217,17 +215,16 @@ final class SearchService {
         let counted = results.prefix(total)
         if current == lastSelection?.start, let selected = selectedAnchor(term: term, options: options) {
             if let index = counted.firstIndex(of: selected.hit) { return (index + 1, total, capped) }
-            // If the first uncounted hit still belongs to this cell,
-            // the exact occurrence may be beyond the limit.
-            let sameCell = capped && results[total].result.row == current.row && results[total].result.col == current.col
-            if !selected.needsValidation || sameCell { return (0, total, capped) }
+            if !selected.needsValidation || results.dropFirst(total).contains(selected.hit) {
+                return (0, total, capped)
+            }
         }
-        let found = counted.firstIndex { $0.result.row == current.row && $0.result.col == current.col }
+        let found = counted.firstIndex { $0.result.start == current }
         return (found.map { $0 + 1 } ?? 0, total, capped)
     }
 
     func selectionRange (for result: SearchResult) -> (start: Position, end: Position) {
-        let start = Position(col: result.col, row: result.row)
+        let start = result.start
         let end = advancePosition(from: start, by: max(result.size, 0))
         return (start, end)
     }

@@ -13,6 +13,8 @@ struct SearchResult: Equatable {
     let col: Int
     let row: Int
     let size: Int
+
+    var start: Position { Position(col: col, row: row) }
 }
 
 /// The selection covers complete terminal cells. The search can match
@@ -124,7 +126,10 @@ final class SearchEngine {
     /// The first `limit` matches, top to bottom, each starting past the end
     /// of the one before. One pass over each logical line: searching again
     /// from each match's end walked the line from its start every time.
-    func findAll (term: String, searchOptions: SearchOptions? = nil, limit: Int) -> [SearchHit] {
+    /// To detect overflow, include one more match and finish the final
+    /// counted cell. A selected occurrence beyond the cap may be in it.
+    func findAll (term: String, searchOptions: SearchOptions? = nil, limit: Int,
+                  probingForMore: Bool = false) -> [SearchHit] {
         guard !term.isEmpty, limit > 0 else {
             return []
         }
@@ -140,11 +145,13 @@ final class SearchEngine {
             let entry = logicalLine(at: row)
             let line = entry.lineAsString
             let finished = forEachMatch(of: term, in: line, options: options, deadline: findDeadline) { found, range in
-                results.append(hit(term: options.regex ? String(line[found]) : term, at: range, row: row,
-                                   offsets: entry.lineOffsets))
-                return results.count < limit
+                let match = hit(term: options.regex ? String(line[found]) : term, at: range, row: row,
+                                offsets: entry.lineOffsets)
+                results.append(match)
+                return results.count < limit ||
+                    (probingForMore && match.result.start == results[limit - 1].result.start)
             }
-            if results.count == limit || !finished {
+            if !finished || (probingForMore ? results.count > limit : results.count == limit) {
                 break
             }
         }
@@ -465,13 +472,20 @@ final class SearchEngine {
     private func validatedHit (_ anchor: SearchAnchor?, term: String, options: SearchOptions?) -> SearchHit? {
         guard let anchor else { return nil }
         let hit = anchor.hit
-        if anchor.needsValidation {
+        guard anchor.needsValidation else { return hit }
+        func candidate(at inset: Int) -> SearchHit? {
             var position = SearchPosition(startCol: hit.result.col, startRow: hit.result.row)
-            let current = findInLine(term: term, searchPosition: &position, searchOptions: options,
-                                     mode: .atSelection, adjustment: hit.startInset)
-            guard current == hit else { return nil }
+            return findInLine(term: term, searchPosition: &position, searchOptions: options,
+                              mode: .atSelection, adjustment: inset)
         }
-        return hit
+        let current = candidate(at: hit.startInset)
+        if current == hit { return hit }
+        // If output replaced the old occurrence, the counter falls back
+        // to the first match starting here. Resume inside these cells only
+        // if that replacement covers the same selection.
+        guard let first = hit.startInset == 0 ? current : candidate(at: 0),
+              first.result.start == hit.result.start, first.result.size == hit.result.size else { return nil }
+        return first
     }
 
     private func lastMatch (of term: String, in rows: Range<Int>, options: SearchOptions?) -> SearchHit? {
