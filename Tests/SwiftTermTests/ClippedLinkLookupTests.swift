@@ -2,6 +2,27 @@ import Testing
 @testable import SwiftTerm
 
 extension LinkLookupTests {
+    @Test func restoringAPathWaitsForWholeWideCharactersAndDropsSentencePunctuation() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 5))
+        let path = "/tmp/中文.txt"
+        terminal.feed(text: path + "!")
+        terminal.resize(cols: 4, rows: 5)
+        terminal.resize(cols: 8, rows: 5) // Only the first wide character fits.
+        #expect(destination(in: terminal, column: 2) == path)
+        terminal.resize(cols: 40, rows: 5)
+        #expect(destination(in: terminal, column: 2) == path)
+    }
+
+    @Test func aCursorBeyondTheRestoredPathDoesNotKeepItClipped() {
+        let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 40, rows: 5))
+        terminal.feed(text: "A /tmp/file.txt\u{1b}[31G")
+        terminal.resize(cols: 8, rows: 5)
+        terminal.resize(cols: 20, rows: 5)
+        // Discard the saved line by editing outside the path.
+        terminal.feed(text: "\rB")
+        #expect(destination(in: terminal) == "/tmp/file.txt")
+    }
+
     @Test(arguments: ["\u{1b}[M", "\u{1b}[L"])
     func movingARowAfterNarrowingDoesNotLoseItsClippedPrefix(command: String) throws {
         let terminal = Terminal(delegate: self, options: TerminalOptions(cols: 20, rows: 3))

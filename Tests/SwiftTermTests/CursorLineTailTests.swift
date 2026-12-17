@@ -196,6 +196,33 @@ final class CursorLineTailTests {
         #expect(t.buffer.x != 1)
     }
 
+    // The copy is kept only because the saved cursor (col 50) is past the
+    // new width. A DECSC after the narrowing replaces that saved cursor:
+    // later resizes must not put the old one back.
+    @Test func aCursorSavedAfterTheNarrowingStaysAfterTwoWidenings() {
+        let t = make(cols: 80)
+        t.feed(text: "\u{1b}[51G\u{1b}7\rPassword:")
+        t.resize(cols: 20, rows: 6)
+        t.feed(text: "\u{1b}7")
+        t.resize(cols: 30, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        t.feed(text: "\u{1b}8X")
+        #expect(text(t, 0) == "Password:X")
+        TerminalTestHarness.assertCursor(t.buffer, col: 10, row: 0)
+    }
+
+    @Test func aCursorSavedAfterTheNarrowingStaysAfterNarrowingAgain() {
+        let t = make(cols: 80)
+        t.feed(text: "\u{1b}[51G\u{1b}7\rPassword:")
+        t.resize(cols: 20, rows: 6)
+        t.feed(text: "\u{1b}7")
+        t.resize(cols: 15, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        t.feed(text: "\u{1b}8X")
+        #expect(text(t, 0) == "Password:X")
+        TerminalTestHarness.assertCursor(t.buffer, col: 10, row: 0)
+    }
+
     @Test func clearingTheScrollbackDropsWhatWasKept() {
         let t = make(cols: 80)
         t.feed(text: "user@example.com's password: ")
@@ -227,6 +254,46 @@ final class CursorLineTailTests {
         t.resize(cols: 80, rows: 6)
         #expect(text(t, 0).hasSuffix("[right]"))
         #expect(line().semanticMarks == before)
+    }
+
+    // An erase with a background colour past the text comes back too.
+    @Test func aColouredEraseAfterTheTextComesBack() {
+        let t = make(cols: 40)
+        t.feed(text: "Password:\u{1b}[44m\u{1b}[K\u{1b}[0m\u{1b}[11G")
+        let blue = t.buffer.lines [t.buffer.yBase][20].attribute.bg
+        t.resize(cols: 5, rows: 6)
+        t.resize(cols: 40, rows: 6)
+        let line = t.buffer.lines [t.buffer.yBase]
+        #expect(text(t, 0) == "Password:")
+        #expect((9..<40).allSatisfy { line [$0].attribute.bg == blue })
+        TerminalTestHarness.assertCursor(t.buffer, col: 10, row: 0)
+    }
+
+    // A widening that has space for only half of a wide character leaves it
+    // out, and the next widening puts it back whole.
+    @Test func aWideCharacterThatDoesNotFitWaits() {
+        let t = make(cols: 40)
+        t.feed(text: "abcde中文fgh")
+        t.resize(cols: 4, rows: 6)
+        t.resize(cols: 8, rows: 6)
+        let line = t.buffer.lines [t.buffer.yBase]
+        #expect(text(t, 0) == "abcde中")
+        #expect(line [7].width == 1 && line [7].code == 0)
+        t.resize(cols: 40, rows: 6)
+        #expect(text(t, 0) == "abcde中文fgh")
+        TerminalTestHarness.assertCursor(t.buffer, col: 12, row: 0)
+    }
+
+    // The cursor past the text comes back to its column, also in steps.
+    @Test func theCursorPastTheTextComesBack() {
+        let t = make(cols: 80)
+        t.feed(text: "Password:\u{1b}[41G")
+        t.resize(cols: 20, rows: 6)
+        t.resize(cols: 30, rows: 6)
+        t.resize(cols: 80, rows: 6)
+        TerminalTestHarness.assertCursor(t.buffer, col: 40, row: 0)
+        t.feed(text: "x")
+        #expect(text(t, 0) == "Password:" + String(repeating: " ", count: 31) + "x")
     }
 
     @Test func clearingDropsWhatWasKept() {

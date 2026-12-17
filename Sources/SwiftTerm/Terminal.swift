@@ -1045,6 +1045,10 @@ open class Terminal {
     // The protocol encoding for the terminal
     private var mouseProtocol: MouseProtocolEncoding = .x10
 
+    var isPixelMouseProtocol: Bool {
+        mouseProtocol == .sgrPixel
+    }
+
     // This is used to track if we are setting the colors, to prevent a
     // recursive invocation (nativeForegroundColor sets the terminal
     // color, which in turn broadcasts the request for a change)
@@ -10229,7 +10233,11 @@ open class Terminal {
         // Use literal search: a dot followed by a combining mark is still a dot
         // to ICU, whereas NSString's default search uses canonical equivalence.
         let tokens = pathTokenRegex.matches(in: text, range: fullRange).map { match in
-            (range: match.range, lastDot: string.range(of: ".", options: [.literal, .backwards], range: match.range).location)
+            // A final dot alone cannot satisfy bareDottedPathLookahead.
+            // Don't retry every component of a long undotted path ending in ".".
+            var range = match.range
+            if string.character(at: NSMaxRange(range) - 1) == 46 { range.length -= 1 }
+            return (range: match.range, lastDot: string.range(of: ".", options: [.literal, .backwards], range: range).location)
         }
         let environments = environmentRegex.matches(in: text, range: fullRange)
         var tokenIndex = 0
@@ -10324,10 +10332,14 @@ open class Terminal {
         let schemeURLChars = #"[\w\-.~:/?#@!$&*+,;=%]"#
         let pathChars = ghosttyImplicitPathCharacters
         let noTrailingPunctuation = #"(?<![,.])"#
-        let noTrailingColon = #"(?<!:)"#
+        // A path can't end in sentence punctuation, except for the dots of a
+        // `.` or `..` path segment, as in Ghostty.
+        let noTrailingPathPunctuation = #"(?:(?<![:.;!?])|(?<=\/\.)(?!\.)|(?<=\/\.\.)(?!\.))"#
         let dottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.)"#
+        // Like dottedPathLookahead, but a dot at the end of the path doesn't count.
+        let bareDottedPathLookahead = #"(?=[\w\-.~:\/?#@!$&*+;=%]*\.[\w\-.~:\/?#@!$&*+;=%])"#
         let nonDottedPathLookahead = #"(?![\w\-.~:\/?#@!$&*+;=%]*\.)"#
-        let pathSpace = #"(?<!:) (?!\#(ghosttyImplicitNextPath))"#
+        let pathSpace = #"(?<![:;!?]) (?!\#(ghosttyImplicitNextPath))"#
         let dottedPathSpaceSegments = #"(?:\#(pathSpace)\#(pathChars)*[\/.])*"#
         let anyPathSpaceSegments = #"(?:\#(pathSpace)\#(pathChars)+)*"#
 
@@ -10360,23 +10372,23 @@ open class Terminal {
             dottedPathLookahead +
             pathChars + "+" +
             dottedPathSpaceSegments +
-            noTrailingColon +
+            noTrailingPathPunctuation +
             "|" +
             nonDottedPathLookahead +
             pathChars + "+" +
             anyPathSpaceSegments +
-            noTrailingColon +
+            noTrailingPathPunctuation +
             ")"
 
         // Ghostty uses (?<!\$\d*) here, which is unsupported by ICU.
         // We enforce the same intent by skipping any match preceded by '$'.
         let bareRelativePathPrefix = #"(?<!\w)[\w][\w\-.]*\/"#
         let bareRelativePathBranch =
-            dottedPathLookahead +
+            bareDottedPathLookahead +
             bareRelativePathPrefix +
             pathChars + "+" +
             dottedPathSpaceSegments +
-            noTrailingColon
+            noTrailingPathPunctuation
 
         let regex = schemeURLBranch + "|" + rootedOrRelativePathBranch + "|" + bareRelativePathBranch
         return try? NSRegularExpression(pattern: regex, options: [])
