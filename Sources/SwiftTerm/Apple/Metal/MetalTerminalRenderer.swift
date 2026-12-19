@@ -1131,13 +1131,6 @@ final class MetalTerminalRenderer {
     private let frameSemaphore = DispatchSemaphore(value: 1)
 #if os(macOS)
     private let pendingFrames = DispatchGroup()
-    private let completedContent = Locked<(ObjectIdentifier, UInt64, CGSize)?>(nil)
-
-    func drawnSize(of snapshot: TerminalSnapshot) -> CGSize? {
-        guard let (identity, version, size) = completedContent.snapshot(),
-              identity == ObjectIdentifier(snapshot), version == snapshot.contentVersion else { return nil }
-        return size
-    }
 #if DEBUG
     typealias FrameCompletionDelay = @Sendable (@escaping @Sendable () -> Void) -> Void
     var nextFrameCompletionDelayForTesting: FrameCompletionDelay?
@@ -1586,21 +1579,13 @@ final class MetalTerminalRenderer {
         let redrawState = redrawState
 #if os(macOS)
         let pendingFrames = self.pendingFrames
-        let completedContent = self.completedContent
-        let size = CGSize(width: drawableSize.width / scale, height: drawableSize.height / scale)
-        let submitted = (ObjectIdentifier(snapshot), snapshot.contentVersion, size)
         pendingFrames.enter()
 #if DEBUG
         let completionDelay = nextFrameCompletionDelayForTesting
         nextFrameCompletionDelayForTesting = nil
 #endif
 #endif
-        commandBuffer.addCompletedHandler { buffer in
-#if os(macOS)
-            if buffer.status == .completed {
-                completedContent.withLock { $0 = submitted }
-            }
-#endif
+        commandBuffer.addCompletedHandler { _ in
             frameSemaphore.signal()
             // Fires on a Metal thread the moment the frame is done, which is
             // the closest thing to "the glyph is on screen" available without

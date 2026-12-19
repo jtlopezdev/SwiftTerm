@@ -3774,10 +3774,6 @@ extension CoreGraphicsPaintHost {
         #else
         // On Mac, we are drawing the terminal buffer
         let cellHeight = cellDimension.height
-        // AppKit can coalesce disjoint updates into one dirty rectangle.
-        // Only confirm rows covered by the context clip and a drawn region.
-        let paintedBounds = dirtyRect.intersection(context.boundingBoxOfClipPath)
-        let drawnRects = (self as? NSView)?.rectsBeingDrawn() ?? []
         let boundsMaxY = bounds.maxY
         let firstRow = snapshot.yDisp+Int ((boundsMaxY-dirtyRect.maxY)/cellHeight)
         let lastRow = snapshot.yDisp+Int((boundsMaxY-dirtyRect.minY)/cellHeight)
@@ -3909,16 +3905,6 @@ extension CoreGraphicsPaintHost {
             let renderMode = snapshotRow.line.renderMode
             let lineOffset = calcLineOffset(forRow: row)
             let lineOrigin = CGPoint(x: 0, y: frame.height - lineOffset)
-#if os(macOS)
-            let rowBounds = CGRect(origin: lineOrigin,
-                                   size: CGSize(width: min(bounds.width, cellDimension.width * CGFloat(snapshot.cols)),
-                                                height: cellHeight))
-            if paintedBounds.contains(rowBounds),
-               drawnRects.isEmpty || drawnRects.contains(where: { $0.contains(rowBounds) }) {
-                snapshotRow.painted = true
-                snapshotRow.paintedWrap = snapshotRow.line.isWrapped
-            }
-#endif
 
             switch renderMode {
             case .single:

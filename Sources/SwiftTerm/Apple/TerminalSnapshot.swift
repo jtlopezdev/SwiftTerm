@@ -158,16 +158,10 @@ final class TerminalSnapshot {
 
     final class Row {
         let line: BufferLine
-#if os(macOS)
-        /// A cursor refresh can replace the snapshot without painting text.
-        /// Keep the previous wrap until Core Graphics draws this row.
-        var painted = false
-        var paintedWrap = false
-#endif
         /// Retains only the source's immutable identity token. This prevents
         /// ABA address reuse without carrying the mutable terminal line into
         /// the render owner.
-        private(set) var sourceIdentityToken: BufferLine.RenderIdentity?
+        private var sourceIdentityToken: BufferLine.RenderIdentity?
         var sourceIdentity: ObjectIdentifier? {
             sourceIdentityToken.map { ObjectIdentifier($0) }
         }
@@ -229,11 +223,6 @@ final class TerminalSnapshot {
 
     private(set) var rows: [Row] = []
     private var rowPool: [Row] = []
-#if os(macOS)
-    /// Identifies the content submitted as one Metal frame. Selection and
-    /// blink updates alone do not change the underlying link destinations.
-    private(set) var contentVersion: UInt64 = 0
-#endif
     /// Bidi paragraphs gathered during `refresh` whose typesetting has not run
     /// yet. Completed by `completePendingBidi()` after the terminal lock is
     /// released — the CoreText work is about 70 % of a refresh on RTL-bearing
@@ -554,9 +543,6 @@ final class TerminalSnapshot {
             previousBidiFont != bidiFont ||
             previousFontCascadeSignature != viewState.fonts.cascadeSignature
 
-#if os(macOS)
-        var contentMoved = cols != buffer.cols || rowCount != buffer.rows || yDisp != buffer.yDisp
-#endif
         firstRow = buffer.yDisp
         yDisp = buffer.yDisp
         yBase = buffer.yBase
@@ -598,12 +584,6 @@ final class TerminalSnapshot {
                 maximumRows: maximumBidiParagraphRows)
             let bidiChanged = contentChanged || bidiInputsChanged ||
                 destination.bidiParagraphRevision != bidiRevision
-#if os(macOS)
-            if bidiChanged {
-                contentMoved = true
-                destination.painted = false
-            }
-#endif
 
             if contentChanged {
                 anyContentChanged = true
@@ -674,9 +654,6 @@ final class TerminalSnapshot {
             }
         }
 
-#if os(macOS)
-        if contentMoved { contentVersion &+= 1 }
-#endif
         // A logical line that continues above or below the visible rows
         // makes the matches depend on rows that this snapshot does not copy.
         let lineCrossesEdge = visibleCount > 0 &&

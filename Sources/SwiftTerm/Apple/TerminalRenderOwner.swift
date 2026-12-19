@@ -894,23 +894,6 @@ final class TerminalRenderOwner: Sendable {
         }
     }
 
-#if os(macOS)
-    @MainActor
-    func linkFrame(viewport: CGRect) -> TerminalLinkFrame? {
-        withRenderState { state in
-            guard let snapshot = currentSession()?.snapshot else { return nil }
-#if canImport(MetalKit)
-            if let renderer = state.renderer {
-                guard let size = renderer.drawnSize(of: snapshot) else { return nil }
-                let drawn = viewport.intersection(CGRect(origin: .zero, size: size))
-                return TerminalLinkFrame(snapshot, viewport: drawn, metal: true)
-            }
-#endif
-            return TerminalLinkFrame(snapshot, viewport: viewport, metal: false)
-        }
-    }
-#endif
-
     func inspection () -> TerminalRenderSnapshotInspection {
         withRenderState { _ in
             guard let snapshot = currentSession()?.snapshot else {
