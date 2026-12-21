@@ -12,6 +12,65 @@ import XCTest
 @testable import SwiftTerm
 
 final class LocalProcessLifecycleTests: XCTestCase {
+    func testSessionWriterDoesNotKeepAReleasedOwnerAlive() throws {
+        let delegate = LifecycleDelegate()
+        var process: LocalProcess? = LocalProcess(delegate: delegate)
+        weak var owner: LocalProcess?
+        owner = process
+        let writer = try XCTUnwrap(process?.makeSessionWriter())
+        process = nil
+        XCTAssertNil(owner)
+        let refused = expectation(description: "released owner")
+        writer([120]) { result in
+            XCTAssertEqual(result, .failure(.notRunning))
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 1)
+    }
+
+    func testDrainTimeoutIsSeparateFromExitAndResetsOnRelaunch() throws {
+        let delegate = LifecycleDelegate()
+        let process = LocalProcess(delegate: delegate)
+        let first = expectation(description: "first data still in flight")
+        let release = DispatchSemaphore(value: 0)
+        let ended = expectation(description: "ended after delivery")
+        delegate.onData = {
+            first.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        delegate.onTermination = { ended.fulfill() }
+        process.drainTimeout = 0.05
+        let writer = process.makeSessionWriter()
+        try process.startProcessChecked(executable: "/bin/sh", args: [
+            "-c", "stty -echo; printf A; read x; printf B; exit 7"
+        ]).get()
+        wait(for: [first], timeout: 2)
+        writer([120, 10]) { result in XCTAssertEqual(try? result.get(), 2) }
+        XCTAssertTrue(waitUntil(timeout: 2) { process.windingDown })
+        XCTAssertTrue(process.outputDrainTimedOut)
+        release.signal()
+        wait(for: [ended], timeout: 2)
+        XCTAssertEqual(delegate.exitCode, 7)
+        XCTAssertTrue(process.outputDrainTimedOut)
+
+        let second = expectation(description: "new session ended")
+        delegate.onData = nil
+        delegate.onTermination = { second.fulfill() }
+        process.drainTimeout = 2
+        try process.startProcessChecked(executable: "/bin/sh", args: ["-c", "read x; exit 8"]).get()
+        XCTAssertFalse(process.outputDrainTimedOut)
+        let refused = expectation(description: "old writer refused")
+        writer([121, 10]) { result in
+            XCTAssertEqual(result, .failure(.notRunning))
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 2)
+        process.makeSessionWriter()([120, 10]) { result in XCTAssertEqual(try? result.get(), 2) }
+        wait(for: [second], timeout: 3)
+        XCTAssertEqual(delegate.exitCode, 8)
+        XCTAssertFalse(process.outputDrainTimedOut)
+    }
+
     func testCheckedLaunchRejectsTruncatedPathsBeforeFork() {
         let delegate = LifecycleDelegate()
         let process = LocalProcess(delegate: delegate)
