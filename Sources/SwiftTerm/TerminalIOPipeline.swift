@@ -137,7 +137,7 @@ final class TerminalIOPipeline: Sendable {
         let deadline = uptimeDeadline(after: timeout)
         let canWait = worker.requestDrain(deadline: deadline)
         assert(canWait, "A pipeline worker cannot wait for its own completion")
-        let stopped = canWait && worker.waitUntilStopped(deadline: deadline)
+        let stopped = canWait && worker.waitUntilStopped(deadline: deadline, checkDrain: true)
         // If a delegate callback exceeds the deadline, the last worker keeps
         // the pty open until that callback returns. Closing it under a live
         // read can cause the EV_VANISHED class of libdispatch crashes.
@@ -323,6 +323,7 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
     private var done = false
     private var runPhase: RunPhase = .streaming
     private var remainingThreads = 0
+    private var drainExpired = false
     private var descriptorsClosed = false
     private var started = false
     private var wakePipesReady = false
@@ -465,7 +466,7 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
     }
 
     /// Waits until both workers stop or the uptime deadline expires.
-    func waitUntilStopped(deadline: UInt64) -> Bool {
+    func waitUntilStopped(deadline: UInt64, checkDrain: Bool = false) -> Bool {
         condition.lock()
         while remainingThreads > 0 {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -476,8 +477,9 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
             _ = condition.wait(until: Date(
                 timeIntervalSinceNow: Double(deadline - now) / 1_000_000_000))
         }
+        let completed = !checkDrain || !drainExpired
         condition.unlock()
-        return true
+        return completed
     }
 
     var coalescingNaps: Int {
@@ -888,6 +890,11 @@ private final class TerminalIOPipelineWorker: @unchecked Sendable {
         precondition(remainingThreads > 0, "TerminalIOPipeline worker count underflow")
         remainingThreads -= 1
         if remainingThreads == 0 {
+            // A worker can stop at the deadline with unread slots before
+            // the waiting reaper reacquires the condition.
+            if case .draining(let deadline) = runPhase {
+                drainExpired = DispatchTime.now().uptimeNanoseconds >= deadline
+            }
             shouldClose = true
         }
         condition.broadcast()

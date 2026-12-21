@@ -159,6 +159,7 @@ private struct LocalProcessSessionState {
     var childMonitor: DispatchSourceProcess?
 #endif
     var drainTimeout: TimeInterval = 0.5
+    var outputDrainTimedOut = false
     var killEscalationDelay: TimeInterval = 0.5
     var loggingDirectory: String?
     var logFileCounter = 0
@@ -306,6 +307,12 @@ public class LocalProcess {
         }
     }
 
+    /// True if the final output drain exceeded its deadline. Bytes may still
+    /// have arrived in full. Read on termination before accepting another launch.
+    public var outputDrainTimedOut: Bool {
+        session.withLock { $0.outputDrainTimedOut }
+    }
+
     /// Bounds the output drain between child exit and the termination callback.
     /// A timed-out drain can drop output that has not yet been delivered, and
     /// with direct delivery it can leave one `dataReceived` still in flight
@@ -446,8 +453,35 @@ public class LocalProcess {
     /// before sending the next block to bound queued input memory.
     public func send(data: ArraySlice<UInt8>,
                      completion: @escaping @Sendable (Result<Int, LocalProcessError>) -> Void) {
+        send(data: data, generation: nil, completion: completion)
+    }
+
+    /// A sendable writer for the current launch, or the next one if idle.
+    /// A retained writer cannot send to a replacement child or keep this owner
+    /// alive. As with send(data:completion:), completion can run inline.
+    public func makeSessionWriter() -> @Sendable (
+        [UInt8], @escaping @Sendable (Result<Int, LocalProcessError>) -> Void
+    ) -> Void {
+        let generation = session.withLock { state in
+            switch state.phase {
+            case .idle, .starting: return state.generation &+ 1
+            default: return state.generation
+            }
+        }
+        return { [lifecycleReference] bytes, completion in
+            guard let process = lifecycleReference.withLock({ $0.value }) else {
+                completion(.failure(.notRunning))
+                return
+            }
+            process.send(data: bytes[...], generation: generation, completion: completion)
+        }
+    }
+
+    private func send(data: ArraySlice<UInt8>, generation: UInt64?,
+                      completion: @escaping @Sendable (Result<Int, LocalProcessError>) -> Void) {
         guard let sendState = session.withLock({ state -> (channel: DispatchIO, debug: Bool)? in
-            guard state.phase == .running || state.phase == .terminating,
+            guard generation == nil || generation == state.generation,
+                  state.phase == .running || state.phase == .terminating,
                   let channel = state.writeChannel else { return nil }
             return (channel, state.debugIO)
         }) else {
@@ -603,7 +637,7 @@ public class LocalProcess {
         }
         guard let drain else { return }
 
-        _ = drain.pipeline?.drainAvailableAndShutdown(timeout: drain.timeout)
+        let timedOut = drain.pipeline?.drainAvailableAndShutdown(timeout: drain.timeout) == false
         let exitCode = Self.exitCode(fromWaitStatus: status)
 
         let teardown = session.withLock { state -> (
@@ -613,6 +647,7 @@ public class LocalProcess {
             guard state.generation == generation, state.phase == .exited else {
                 return (false, nil)
             }
+            state.outputDrainTimedOut = timedOut
             state.pipeline = nil
             state.reaper = nil
             let writeChannel = state.writeChannel
@@ -706,6 +741,7 @@ public class LocalProcess {
         let admitted = session.withLock { state -> Bool in
             guard state.phase == .idle else { return false }
             state.phase = .starting
+            state.outputDrainTimedOut = false
             state.directory = nil
             return true
         }
